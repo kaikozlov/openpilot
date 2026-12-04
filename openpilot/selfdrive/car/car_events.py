@@ -58,9 +58,10 @@ class CarEvents:
 
     elif self.CP.brand == 'toyota':
       if self.CP.flags & ToyotaFlags.TSS3 and not self.CP.pcmCruise:
+        # CarState reports a MAIN press as buttonEnable, like panda safety it toggles: pressing it while engaged disengages
         for b in CS.buttonEvents:
-          if b.type == ButtonType.mainCruise and b.pressed:
-            events.add(EventName.buttonCancel if CC.enabled else EventName.buttonEnable)
+          if b.type == ButtonType.mainCruise and b.pressed and CC.enabled:
+            events.add(EventName.buttonCancel)
 
       # TODO: when we check for unexpected disengagement, check gear not S1, S2, S3
       if self.CP.openpilotLongitudinalControl:
