@@ -36,7 +36,9 @@ from openpilot.common.filter_simple import FirstOrderFilter
 from openpilot.common.realtime import config_realtime_process, DT_MDL
 from openpilot.common.transformations.camera import DEVICE_CAMERAS
 from openpilot.system.camerad.cameras.nv12_info import get_nv12_info
-from openpilot.common.transformations.model import get_warp_matrix
+from openpilot.common.transformations.model import calib_from_sbigmodel_at, get_warp_matrix
+from openpilot.selfdrive.navigation import model_map
+from openpilot.selfdrive.navigation.odin import NAV_VECTOR_LEN, encode_nav_instruction
 from openpilot.selfdrive.controls.lib.desire_helper import DesireHelper
 from openpilot.selfdrive.controls.lib.drive_helpers import get_accel_from_plan, should_stop, smooth_value, get_curvature_from_plan
 from openpilot.selfdrive.modeld.parse_model_outputs import Parser
@@ -50,6 +52,48 @@ LAT_SMOOTH_SECONDS = 0.0
 LONG_SMOOTH_SECONDS = 0.3
 MIN_LAT_CONTROL_SPEED = 0.3
 BIG_MODEL_TIMEOUT = 60
+NAV_STALE_TIMEOUT = 1.5
+TURN_DESIRES = [log.Desire.turnLeft, log.Desire.turnRight]
+
+
+def get_desire_input(desire: np.ndarray, prev_desire: np.ndarray) -> np.ndarray:
+  """Lane changes are a pulse on the rising edge, the model decides when they are completed. Turns are held while the blinker is on."""
+  desire_input = np.where(desire - prev_desire > .99, desire, 0)
+  desire_input[TURN_DESIRES] = desire[TURN_DESIRES]
+  return desire_input
+
+
+def wide_calib_from_model(metadata: Mapping[str, str]) -> np.ndarray | None:
+  """The framing of the wide camera a model was trained on. None is the stock one. The model has to give both numbers."""
+  fl, cy = metadata.get('sbigmodel_fl'), metadata.get('sbigmodel_cy')
+  return calib_from_sbigmodel_at(float(fl), float(cy)) if fl is not None and cy is not None else None
+
+
+def gate_nav_inputs(
+  nav_map: np.ndarray,
+  zero_nav_map: np.ndarray,
+  nav_vec: np.ndarray,
+  zero_nav_vec: np.ndarray,
+  vec_desire: np.ndarray,
+  *,
+  has_map: bool,
+  has_navigation: bool,
+  map_ok: bool,
+  nav_ok: bool,
+) -> tuple[np.ndarray | None, np.ndarray | None]:
+  """Drop map and instruction together when either is stale/invalid so the model never sees half-valid nav inputs."""
+  if has_map and has_navigation:
+    active = map_ok and nav_ok
+    if active:
+      vec_desire[[1, 2, 5, 6]] = 0.0
+    return (nav_map if active else zero_nav_map), (nav_vec if active else zero_nav_vec)
+  if has_map:
+    if map_ok:
+      vec_desire[[1, 2, 5, 6]] = 0.0
+    return (nav_map if map_ok else zero_nav_map), None
+  if has_navigation:
+    return None, (nav_vec if nav_ok else zero_nav_vec)
+  return None, None
 
 
 def get_action_from_model(model_output: dict[str, np.ndarray], prev_action: log.ModelDataV2.Action,
@@ -161,14 +205,29 @@ class ModelState:
     self.state_pairs = {name: f'next_{name}' for name in self.input_shapes if f'next_{name}' in jits['metadata']['output_shapes']}
     self.vision_input_names = ('img', 'big_img')
     self.output_slices = pickle.loads(base64.b64decode(jits['metadata']['metadata']['output_slices']))
+    self.model_metadata = dict(jits['metadata']['metadata'])
+    self.has_map = 'nav_map' in self.input_shapes
+    self.has_navigation = 'navigation' in self.input_shapes
+    self.nav_distance_mode = str(self.model_metadata.get('nav_distance_mode', 'linear'))
+    self.nav_include_destination = str(self.model_metadata.get('nav_include_destination', '0')) == '1'
+    self.nav_mode = str(self.model_metadata.get('nav_mode', ''))
+    raw_hw = self.model_metadata.get('nav_heading_half_window')
+    self.nav_heading_half_window = float(raw_hw) if raw_hw is not None else None
+    self.calib_from_sbig = wide_calib_from_model(self.model_metadata)
+    self.transform_extra = np.zeros((3, 3), dtype=np.float32)
 
     self.prev_desire = np.zeros(ModelConstants.DESIRE_LEN, dtype=np.float32)
     self.chestnut = chestnut
 
     stride, y_height, uv_height, _ = get_nv12_info(cam_w, cam_h)
     self.frame_copy_size = stride * (y_height + uv_height)
+    warp_artifact = load_model(f'driving_warp_{cam_w}x{cam_h}', chestnut)
+    self.zero_copy_warp = self.model_device.startswith('QCOM') and 'input_frame_0' in warp_artifact['input_specs']
+    self.can_map_blob = self.zero_copy_warp and hasattr(Device[self.model_device].iface, 'map')
+    self._blob_cache: dict[int, Tensor] = {}
+    self._fallback_frames: list[Tensor] | None = None
     self.pack_inputs()
-    self.run_warp = load_model(f'driving_warp_{cam_w}x{cam_h}', chestnut)['run']
+    self.run_warp = warp_artifact['run']
     self.run_model = jits['run']
     self.outputs = {name: Tensor(np.zeros(shape, dtype=dtype), device=device).realize() for name, (shape, dtype, device) in jits['output_specs'].items()}
     self.copy_outputs = compile_copy(self.outputs['outputs'].to('CPU'))
@@ -181,36 +240,75 @@ class ModelState:
     shapes = {'tfm': (2, 3, 3)} | {name: shape for name, (shape, _) in self.input_shapes.items()
                                    if name not in self.state_pairs and name != 'new_img'}
     npy_size = sum(round_up(math.prod(shape) * 4, 128) for shape in shapes.values())
-    self.packed_input = np.zeros(npy_size + 2 * self.frame_copy_size, dtype=np.uint8)
-    self.input_host = Tensor(self.packed_input, device='NPY')
-    self.input_device = self.input_host.to(self.model_device)
-    self.copy_inputs = compile_copy(self.input_device)
-    self.copy_inputs()
+    total_size = npy_size if self.zero_copy_warp else npy_size + 2 * self.frame_copy_size
+    if self.model_device.startswith('QCOM'):
+      # QCOM KGSL/MSM allocations are CPU-mapped write-combining memory; stage inputs directly to avoid extra copies.
+      self.input_device = Tensor(np.zeros(total_size, dtype=np.uint8), device=self.model_device).realize()
+      self.packed_input = np.frombuffer(self.input_device._buffer().host.view(fmt='B').mv, dtype=np.uint8)
+      self.copy_inputs: Callable[[], Tensor] = lambda: self.input_device
+    else:
+      self.packed_input = np.zeros(total_size, dtype=np.uint8)
+      self.input_host = Tensor(self.packed_input, device='NPY')
+      self.input_device = self.input_host.to(self.model_device)
+      self.copy_inputs = compile_copy(self.input_device)
+      self.copy_inputs()
     self.npy = {}
     offset = 0
     for name, shape in shapes.items():
       self.npy[name] = np.ndarray(shape, dtype=np.float32, buffer=self.packed_input, offset=offset)
       self.input_queues[name] = input_view(self.input_device._buffer(), shape, dtypes.float32, offset)
       offset += round_up(self.npy[name].nbytes, 128)
-    self.frames = self.packed_input[npy_size:].reshape(2, self.frame_copy_size)
-    self.warp_inputs = {'input_frame': input_view(self.input_device._buffer(), self.frames.shape, dtypes.uint8, npy_size),
-                        'M_inv': self.input_queues.pop('tfm')}
+    tfm_tensor = self.input_queues.pop('tfm')
+    if self.zero_copy_warp:
+      self.frames = np.empty((0,), dtype=np.uint8)
+      self.warp_inputs = {'M_inv': tfm_tensor}
+    else:
+      self.frames = self.packed_input[npy_size:].reshape(2, self.frame_copy_size)
+      self.warp_inputs = {'input_frame': input_view(self.input_device._buffer(), self.frames.shape, dtypes.uint8, npy_size),
+                          'M_inv': tfm_tensor}
 
   def slice_outputs(self, model_outputs: np.ndarray, output_slices: dict[str, slice]) -> dict[str, np.ndarray]:
     return {k: model_outputs[np.newaxis, v] for k,v in output_slices.items()}
 
   def run(self, bufs: Mapping[str, VisionBuf | np.ndarray], transforms: dict[str, np.ndarray],
           inputs: dict[str, np.ndarray], after_enqueue: Callable[[], None] | None = None) -> dict[str, np.ndarray]:
-    for i, key in enumerate(self.vision_input_names):
-      np.copyto(self.frames[i], np.frombuffer(bufs[key].data, dtype=np.uint8, count=self.frame_copy_size))
-      self.npy['tfm'][i] = transforms[key]
+    if self.zero_copy_warp:
+      for i, key in enumerate(self.vision_input_names):
+        buf = bufs[key]
+        arr = np.frombuffer(buf.data, dtype=np.uint8, count=self.frame_copy_size)
+        if self.can_map_blob and hasattr(buf, 'fd'):
+          ptr = arr.ctypes.data
+          if ptr not in self._blob_cache:
+            self._blob_cache[ptr] = Tensor.from_blob(ptr, (self.frame_copy_size,), dtype='uint8', device=self.model_device)
+          self.warp_inputs[f'input_frame_{i}'] = self._blob_cache[ptr]
+        else:
+          if self._fallback_frames is None:
+            self._fallback_frames = [Tensor(np.zeros(self.frame_copy_size, dtype=np.uint8), device=self.model_device).realize() for _ in range(2)]
+          np.copyto(np.frombuffer(self._fallback_frames[i]._buffer().host.view(fmt='B').mv, dtype=np.uint8), arr)
+          self.warp_inputs[f'input_frame_{i}'] = self._fallback_frames[i]
+        self.npy['tfm'][i] = transforms[key]
+    else:
+      for i, key in enumerate(self.vision_input_names):
+        np.copyto(self.frames[i], np.frombuffer(bufs[key].data, dtype=np.uint8, count=self.frame_copy_size))
+        self.npy['tfm'][i] = transforms[key]
 
-    # Model decides when action is completed, so desire input is just a pulse triggered on rising edge
     inputs['desire_pulse'][0] = 0
-    self.npy['desire'][:] = np.where(inputs['desire_pulse'] - self.prev_desire > .99, inputs['desire_pulse'], 0)
+    self.npy['desire'][:] = get_desire_input(inputs['desire_pulse'], self.prev_desire)
     self.prev_desire[:] = inputs['desire_pulse']
     self.npy['traffic_convention'][:] = inputs['traffic_convention']
     self.npy['action_t'][:] = inputs['action_t']
+    if self.has_map:
+      nav_map = inputs.get('nav_map')
+      if nav_map is not None:
+        self.npy['nav_map'][:] = nav_map
+      else:
+        self.npy['nav_map'].fill(0.0)
+    if self.has_navigation:
+      navigation = inputs.get('navigation')
+      if navigation is not None:
+        self.npy['navigation'][:] = navigation
+      else:
+        self.npy['navigation'].fill(0.0)
 
     self.copy_inputs()
     self.input_queues['new_img'] = self.run_warp(**self.warp_inputs)
@@ -314,6 +412,7 @@ def main(demo=False):
   assert model is not None
   params.put_bool("ChestnutLoading", False)
   cloudlog.warning(f"models loaded in {time.monotonic() - st:.1f}s, modeld starting")
+  cloudlog.warning(f"wide camera framing from the model: {model.calib_from_sbig is not None}")
 
   config_realtime_process(7, 54)
 
@@ -321,7 +420,17 @@ def main(demo=False):
   pub_socks = ["modelV2", "drivingModelData", "cameraOdometry"] + (["chestnutGpuState"] if CHESTNUT else [])
   pm = PubMaster(pub_socks)
   sm = SubMaster(["deviceState", "carState", "narrowRoadCameraState", "extrinsicsCalibration", "driverMonitoringState",
-                  "carControl", "controlsState", "lateralDelay"])
+                  "carControl", "controlsState", "lateralDelay", "navInstruction"],
+                 ignore_alive=["navInstruction"], ignore_avg_freq=["navInstruction"], ignore_valid=["navInstruction"])
+  vipc_client_map = VisionIpcClient("mapsd", VisionStreamType.VISION_STREAM_MAP, True)
+  last_map_connect = -1.0
+  map_buf_shape = model.input_shapes['nav_map'][0] if model.has_map else (1, 1, 256, 256)
+  nav_map_arr = np.zeros(map_buf_shape, dtype=np.float32)
+  zero_nav_map_arr = np.zeros(map_buf_shape, dtype=np.float32)
+  nav_vec_shape = model.input_shapes['navigation'][0] if model.has_navigation else (1, NAV_VECTOR_LEN)
+  nav_vec_arr = np.zeros(nav_vec_shape, dtype=np.float32)
+  zero_nav_vec_arr = np.zeros(nav_vec_shape, dtype=np.float32)
+  last_map_ts = 0.0
 
   publish_state = PublishState()
   params = Params()
@@ -334,7 +443,6 @@ def main(demo=False):
   run_count = 0
 
   model_transform_main = np.zeros((3, 3), dtype=np.float32)
-  model_transform_extra = np.zeros((3, 3), dtype=np.float32)
   extrinsics_calibration_seen = False
   buf_main, buf_extra = None, None
   meta_main = FrameMeta()
@@ -399,7 +507,9 @@ def main(demo=False):
       model_transform_main = get_warp_matrix(device_from_calib_euler, main_intrinsics, False).astype(np.float32)
       has_wide_camera = use_extra_client or main_wide_camera
       extra_intrinsics = dc.wide_road.intrinsics if has_wide_camera else dc.narrow_road.intrinsics
-      model_transform_extra = get_warp_matrix(device_from_calib_euler, extra_intrinsics, True).astype(np.float32)
+      for m in (model, small_model):
+        if m is not None:
+          m.transform_extra = get_warp_matrix(device_from_calib_euler, extra_intrinsics, True, m.calib_from_sbig).astype(np.float32)
       extrinsics_calibration_seen = True
 
     traffic_convention = np.zeros(2)
@@ -420,7 +530,7 @@ def main(demo=False):
     frame_drop_ratio = frames_dropped / (1 + frames_dropped)
 
     bufs = {name: buf_extra if 'big' in name else buf_main for name in model.vision_input_names}
-    transforms = {name: model_transform_extra if 'big' in name else model_transform_main for name in model.vision_input_names}
+    transforms = {name: model.transform_extra if 'big' in name else model_transform_main for name in model.vision_input_names}
     frame_delay = DT_MDL # compensate for time passed since the frame was captured: current_time - timestamp_eof is 50ms on average
     action_delay = DT_MDL / 2 # middle of the interval between model output (current state) and next frame (expected state)
     lat_action_t = lat_delay + frame_delay + action_delay
@@ -430,6 +540,49 @@ def main(demo=False):
       'traffic_convention': traffic_convention,
       'action_t': np.array([lat_action_t, long_action_t], dtype=np.float32),
     }
+    now_nav = time.monotonic()
+    map_ok = False
+    if model.has_map:
+      if not vipc_client_map.is_connected() and (now_nav - last_map_connect) >= 1.0:
+        last_map_connect = now_nav
+        vipc_client_map.connect(False)
+      if vipc_client_map.is_connected():
+        mbuf = vipc_client_map.recv(timeout_ms=0)
+        if mbuf is not None:
+          if vipc_client_map.timestamp_sof > 0:
+            if model.nav_mode == model_map.NAV_MODE:
+              nav_map_arr[0], nav_vec_arr[0] = model_map.unpack(mbuf.data)
+            else:
+              nav_map_arr[:] = np.frombuffer(mbuf.data, dtype=np.uint8, count=nav_map_arr.size).reshape(nav_map_arr.shape)
+            last_map_ts = now_nav
+          else:
+            nav_map_arr.fill(0.0)
+            last_map_ts = 0.0
+      if last_map_ts > 0.0 and (now_nav - last_map_ts) > NAV_STALE_TIMEOUT:
+        nav_map_arr.fill(0.0)
+        last_map_ts = 0.0
+      map_ok = last_map_ts > 0.0
+    nav_ok = False
+    if model.nav_mode == model_map.NAV_MODE:
+      nav_ok = map_ok  # the numbers came with the map
+    elif model.has_navigation:
+      ni = sm['navInstruction']
+      nav_fresh = sm.recv_time['navInstruction'] > 0.0 and (now_nav - sm.recv_time['navInstruction']) <= NAV_STALE_TIMEOUT
+      nav_ok = sm.valid['navInstruction'] and sm.alive['navInstruction'] and nav_fresh
+      encode_nav_instruction(
+        ni.maneuverType, ni.maneuverModifier, float(ni.maneuverDistance),
+        valid=nav_ok, distance_mode=model.nav_distance_mode,
+        include_destination=model.nav_include_destination, out=nav_vec_arr,
+      )
+    if model.has_map or model.has_navigation:
+      gated_map, gated_nav = gate_nav_inputs(
+        nav_map_arr, zero_nav_map_arr, nav_vec_arr, zero_nav_vec_arr, vec_desire,
+        has_map=model.has_map, has_navigation=model.has_navigation, map_ok=map_ok, nav_ok=nav_ok,
+      )
+      if gated_map is not None:
+        inputs['nav_map'] = gated_map
+      if gated_nav is not None:
+        inputs['navigation'] = gated_nav
 
     mt1 = time.perf_counter()
     try:
