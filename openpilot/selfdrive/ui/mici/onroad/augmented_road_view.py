@@ -302,6 +302,8 @@ class AugmentedRoadView(CameraView):
     # Custom UI extension point - add custom overlays here
     # Use self._content_rect for positioning within camera bounds
     if show_navigation:
+      self._navigation.touched = self.is_pressed and not self._bookmark_icon.interacting() and \
+                                 gui_app.last_mouse_event.pos.x > self._content_rect.x + self._content_rect.width
       self._navigation.render(rl.Rectangle(self._content_rect.x + self._content_rect.width, self.rect.y, PANEL_WIDTH, self.rect.height))
 
     self._bookmark_icon.render(self.rect)

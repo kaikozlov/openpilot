@@ -79,6 +79,7 @@ class MiciMainLayout(Scroller):
       on_alerts=lambda: gui_app.push_widget(self._alerts_layout),
       alert_count_callback=self._alerts_layout.active_alerts,
       alert_icon_callback=self._alerts_layout.highest_severity_icon,
+      on_navigation=lambda: gui_app.push_widget(self._settings_layout.navigation_panel),
     )
     for layout in (self._car_onroad_layout, self._body_onroad_layout):
       layout.set_click_callback(lambda: self._scroll_to(self._home_layout))

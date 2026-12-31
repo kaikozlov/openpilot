@@ -79,8 +79,21 @@ def next_stop(params: Params) -> Stop | None:
 
 # *** places ***
 
+SAME_PLACE = 0.002  # degrees, two hundred meters
+
+
+def _words(text: str) -> list[str]:
+  return re.findall(r'\w+', re.sub(r"['’]", '', text.lower()))
+
+
+def _same_place(a: dict, b: dict) -> bool:
+  """Two of a chain have the same name."""
+  stop, other = a['stops'][-1], b['stops'][-1]
+  return a['name'] == b['name'] and all(abs(float(stop[key]) - float(other[key])) < SAME_PLACE for key in ('latitude', 'longitude'))
+
+
 class Places:
-  """Recent and saved places, newest first. A place is {name, stops}, and more than one stop makes it a trip."""
+  """Recent and saved places, newest first. A place is {name, stops, address}, and more than one stop makes it a trip."""
 
   def __init__(self, path: Path | None = None):
     self.path = path or navigation_path() / 'places.json'
@@ -91,16 +104,35 @@ class Places:
     except (OSError, ValueError, KeyError, TypeError):
       return []
 
-  def add(self, name: str, stops: list[Stop], saved: bool = False):
-    places = self.load()
-    known = next((p for p in places if p['name'] == name), {})
-    place = {'name': name, 'stops': stops, 'saved': saved or known.get('saved', False)}
-    places = [place, *(p for p in places if p['name'] != name)]
+  def add(self, name: str, stops: list[Stop], saved: bool = False, address: str = ''):
+    """saved: under this name, instead of what had it before."""
+    place = {'name': name, 'stops': stops, 'saved': saved, 'address': address}
+    known, others = [], []
+    for p in self.load():
+      (known if _same_place(p, place) or (saved and p['name'] == name) else others).append(p)
+    place['saved'] = saved or any(p.get('saved') for p in known)
+    place['address'] = address or next((p['address'] for p in known if p.get('address') and _same_place(p, place)), '')
+    places = [place, *others]
     recents = [p for p in places if not p.get('saved')][MAX_RECENTS:]
     self._write([p for p in places if p not in recents])
 
+  def set_saved(self, place: dict, saved: bool):
+    self._write([{**p, 'saved': saved} if _same_place(p, place) else p for p in self.load()])
+
   def remove(self, name: str):
     self._write([p for p in self.load() if p['name'] != name])
+
+  def remove_place(self, place: dict):
+    self._write([p for p in self.load() if not _same_place(p, place)])
+
+  def find(self, text: str) -> dict | None:
+    """The first with words that start like those of the text."""
+    words = _words(text)
+    for place in sorted(self.load(), key=lambda p: not p.get('saved')) if words else ():
+      known = _words(f"{place['name']} {place.get('address', '')}")
+      if all(any(k.startswith(word) for k in known) for word in words):
+        return place
+    return None
 
   def _write(self, places: list[dict]):
     self.path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
@@ -200,7 +232,7 @@ without a command: show the trip"""
 def main(args: list[str]) -> int:
   params, places = Params(), Places()
   command, rest = (args[0], args[1:]) if args else ('', [])
-  known = {place['name'].lower(): place['stops'] for place in places.load()}
+  known = {place['name'].lower(): place['stops'] for place in reversed(places.load())}
 
   def stops_for(words: list[str]) -> list[Stop]:
     text = ' '.join(words)

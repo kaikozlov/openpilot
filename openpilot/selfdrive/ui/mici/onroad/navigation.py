@@ -21,7 +21,7 @@ from openpilot.selfdrive.ui.mici.onroad.status import lerp_color
 from openpilot.selfdrive.ui.onroad.cameraview import CONNECTION_RETRY_INTERVAL
 from openpilot.selfdrive.ui.ui_state import ui_state
 from openpilot.system.ui.lib.application import FontWeight, gui_app
-from openpilot.system.ui.lib.text_measure import measure_text_cached
+from openpilot.system.ui.lib.text_measure import fit_text, measure_text_cached
 from openpilot.system.ui.widgets import Widget
 
 PANEL_WIDTH = 261
@@ -80,19 +80,6 @@ def short_name(name: str) -> str:
     elif word in SHORT_DIRECTIONS and ((i == 0 and len(words) > 2) or 0 < i == len(words) - 1):
       words[i] = SHORT_DIRECTIONS[word]
   return ' '.join(words)
-
-
-@lru_cache(maxsize=64)
-def fit_text(weight: FontWeight, text: str, size: int, min_size: int, width: float) -> tuple[str, int]:
-  """The text and its size to fit a width: smaller, then cut."""
-  font = gui_app.font(weight)
-  while size > min_size and measure_text_cached(font, text, size).x > width:
-    size -= 1
-  if measure_text_cached(font, text, size).x > width:
-    while text and measure_text_cached(font, text + '...', size).x > width:
-      text = text[:-1]
-    text = text.rstrip() + '...'
-  return text, size
 
 
 def _shade(width: int, height: int) -> np.ndarray:
@@ -182,6 +169,8 @@ class NavigationPanel(Widget):
     self._trip_length = 0.0  # meters, to the next stop
     self._destination: dict | None = None
     self._had_route = False
+    self.touched = False  # a tap opens the trip
+    self._touched = FirstOrderFilter(0.0, 0.03, dt)
 
     self._bold = gui_app.font(FontWeight.BOLD)
     self._semi_bold = gui_app.font(FontWeight.SEMI_BOLD)
@@ -229,6 +218,8 @@ class NavigationPanel(Widget):
       self._draw_trip(rect)
     if (status := self._status()) is not None:
       self._draw_status(rect, *status)
+    if (touched := self._touched.update(self.touched)) > 0.02:
+      rl.draw_rectangle_rec(rect, rl.Color(255, 255, 255, round(45 * touched)))
     rl.end_scissor_mode()
 
   @property

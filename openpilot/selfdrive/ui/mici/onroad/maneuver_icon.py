@@ -95,10 +95,14 @@ def _alpha(group: str, side: int, size: int) -> np.ndarray:
 
 @cache
 def maneuver_texture(maneuver: Maneuver, size: int) -> rl.Texture:
+  return alpha_texture(_alpha(*maneuver, round(size * gui_app._scale)), size)
+
+
+def alpha_texture(alpha: np.ndarray, size: int) -> rl.Texture:
   """White, to tint."""
-  pixels = round(size * gui_app._scale)
+  pixels = len(alpha)
   rgba = np.full((pixels, pixels, 4), 255, dtype=np.uint8)
-  rgba[..., 3] = _alpha(*maneuver, pixels)
+  rgba[..., 3] = alpha
   texture = rl.load_texture_from_image(rl.Image(None, pixels, pixels, 1, rl.PixelFormat.PIXELFORMAT_UNCOMPRESSED_R8G8B8A8))
   rl.update_texture(texture, rgba)
   rl.set_texture_filter(texture, rl.TextureFilter.TEXTURE_FILTER_BILINEAR)

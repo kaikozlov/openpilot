@@ -58,6 +58,30 @@ class TestDestinations(unittest.TestCase):
     places.path.write_text('broken')
     self.assertEqual(places.load(), [])
 
+  def test_places_of_a_chain(self):
+    places = Places()
+    first, second = ([make_stop(latitude, -97.0, 'Taco Bell')] for latitude in (37.0, 37.1))
+    places.add('Taco Bell', first, address='1 Main St, Springfield')
+    places.add('Taco Bell', second)
+    places.set_saved(places.load()[1], True)
+    places.add('Taco Bell', [make_stop(37.0001, -97.0, 'Taco Bell')])  # another door of the first
+    self.assertEqual([(p['stops'][0]['latitude'], p['saved'], p['address']) for p in places.load()],
+                     [(37.0001, True, '1 Main St, Springfield'), (37.1, False, '')])
+    places.add('Taco Bell', second, saved=True)  # the name is for this one now
+    self.assertEqual([p['stops'] for p in places.load()], [second])
+    places.remove_place(places.load()[0])
+    self.assertEqual(places.load(), [])
+
+  def test_find_place(self):
+    places = Places()
+    places.add("Love's Travel Stop", self.stops[:1], address='1 Main St, Springfield')
+    places.add('In-N-Out Burger', self.stops[1:2])
+    places.add('Lovely Cafe', self.stops[2:])
+    for text, name in [('loves', "Love's Travel Stop"), ('lov', 'Lovely Cafe'), ('stop main', "Love's Travel Stop"), ('in n out', 'In-N-Out Burger'),
+                       ('1 ma', "Love's Travel Stop"), ('taco', None), ('', None), ('-', None)]:
+      place = places.find(text)
+      self.assertEqual(place and place['name'], name)
+
   def test_search(self):
     with patch('requests.get') as get:
       get.return_value.json.return_value = SEARCHED

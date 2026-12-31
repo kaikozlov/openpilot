@@ -62,7 +62,7 @@ def _blur(img: np.ndarray, sigma: float) -> np.ndarray:
 
 
 @functools.cache
-def _card_texture(pressed: bool) -> rl.Texture:
+def card_texture(pressed: bool) -> rl.Texture:
   """Nine-slice texture of the card background, see draw_card"""
   size = 2 * CARD_SLICE + 1
   px = gui_app._scale
@@ -93,7 +93,7 @@ def _slices(start: float, length: float) -> list[tuple[float, float, float, floa
 
 def draw_card(rect: rl.Rectangle, pressed: bool = False):
   """Draw an alert card background, sized to rect"""
-  texture = _card_texture(pressed)
+  texture = card_texture(pressed)
   for sy, sh, dy, dh in _slices(rect.y, rect.height):
     for sx, sw, dx, dw in _slices(rect.x, rect.width):
       if dw > 0 and dh > 0:

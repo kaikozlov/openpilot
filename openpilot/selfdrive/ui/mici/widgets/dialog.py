@@ -113,6 +113,8 @@ class BigInputDialog(BigDialogBase):
     self._keyboard.set_enabled(lambda: self.enabled and not self.is_dismissing)  # for nav stack + NavWidget
     self._text_valid = lambda text: len(text) >= minimum_length and (text_validator is None or text_validator(text))
 
+    self._text_y = 15.0  # from the top
+
     self._backspace_held_time: float | None = None
 
     self._backspace_img = gui_app.texture("icons_mici/settings/keyboard/backspace.png", 42, 36)
@@ -158,9 +160,8 @@ class BigInputDialog(BigDialogBase):
     candidate_char = self._keyboard.get_candidate_character()
     text_size = measure_text_cached(gui_app.font(FontWeight.ROMAN), text + candidate_char or self._hint_label.text, self.TEXT_INPUT_SIZE)
 
-    bg_block_margin = 5
     text_x = PADDING / 2 + self._enter_img.width + PADDING
-    text_field_rect = rl.Rectangle(text_x, self._rect.y + PADDING - bg_block_margin,
+    text_field_rect = rl.Rectangle(text_x, self._rect.y + self._text_y,
                                    self._rect.width - text_x * 2,
                                    text_size.y)
 
