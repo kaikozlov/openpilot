@@ -43,6 +43,13 @@ def stop_name(stop: Stop) -> str:
   return str(stop.get('place_name') or f"{stop['latitude']:.4f}, {stop['longitude']:.4f}")
 
 
+def nav_error(error: Exception) -> str:
+  """For people. An exception from requests has the URL, with the token in it."""
+  if isinstance(error, requests.HTTPError) and error.response is not None and error.response.status_code in (401, 403):
+    return 'needs comma prime'
+  return 'no connection' if isinstance(error, (requests.ConnectionError, requests.Timeout)) else 'search failed'
+
+
 # *** the trip ***
 
 def get_trip(params: Params) -> list[Stop]:
@@ -223,9 +230,11 @@ def main(args: list[str]) -> int:
       set_trip(params, stops_for(rest) + get_trip(params))
     elif command:
       set_trip(params, stops_for(args))
-  except (ValueError, requests.RequestException) as e:
-    # a requests exception has the URL, with the token in it
-    print(e if isinstance(e, ValueError) and not isinstance(e, requests.RequestException) else 'no connection to the map server')
+  except requests.RequestException as e:
+    print(nav_error(e))
+    return 1
+  except ValueError as e:
+    print(e)
     return 1
 
   trip = get_trip(params)

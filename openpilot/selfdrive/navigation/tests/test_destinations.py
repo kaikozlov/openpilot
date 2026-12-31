@@ -3,10 +3,14 @@ import unittest
 from pathlib import Path
 from unittest.mock import MagicMock, patch
 
+import requests
+
 from openpilot.common.params import Params
 from openpilot.common.prefix import OpenpilotPrefix
 from openpilot.selfdrive.navigation import destinations
-from openpilot.selfdrive.navigation.destinations import MAX_RECENTS, Places, clear_trip, get_trip, main, make_stop, next_stop, parse_maps_link, search, set_trip
+from openpilot.selfdrive.navigation.destinations import (
+  MAX_RECENTS, Places, clear_trip, get_trip, main, make_stop, nav_error, next_stop, parse_maps_link, search, set_trip,
+)
 
 SEARCHED = {'features': [
   {'geometry': {'coordinates': [-1.0, 1.0]}, 'properties': {
@@ -61,6 +65,15 @@ class TestDestinations(unittest.TestCase):
     self.assertEqual(first, {'latitude': 1.001, 'longitude': -1.001, 'place_name': 'Taco Bell', 'address': '1 Main St, Springfield'})
     self.assertEqual((second['latitude'], second['longitude']), (2.0, -2.0))
     self.assertEqual(get.call_args.kwargs['params']['proximity'], '-1.50000,1.50000')
+
+  def test_errors(self):
+    forbidden = requests.HTTPError('token', response=MagicMock(status_code=403))
+    for error, message in [(forbidden, 'needs comma prime'), (requests.HTTPError('token', response=MagicMock(status_code=500)), 'search failed'),
+                           (requests.ConnectionError('token'), 'no connection'), (KeyError('features'), 'search failed')]:
+      self.assertEqual(nav_error(error), message)
+    with patch('requests.get', side_effect=forbidden), patch('builtins.print') as output:
+      self.assertEqual(main(['taco bell']), 1)
+      output.assert_called_once_with('needs comma prime')
 
   def test_maps_links(self):
     maps = 'https://www.google.com/maps'

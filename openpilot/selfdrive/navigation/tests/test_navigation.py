@@ -2,6 +2,7 @@ import gzip
 import io
 import itertools
 import json
+import os
 import pickle
 import re
 import struct
@@ -27,7 +28,8 @@ from openpilot.selfdrive.navigation import model_map
 from openpilot.selfdrive.navigation.helpers import GPS_DELAY, CarCourse, DrivenDistance
 from openpilot.selfdrive.navigation.mapsd import MODEL_MAP_PERIOD, PREFETCH_DISTANCE, RELOCATE_SECONDS, MapsD, split_route
 from openpilot.selfdrive.navigation.navd import (
-  MANEUVER_TRANSITION_THRESHOLD, RECOMPUTE_HOLD, REROUTE_TIME_MIN, ROUTE_RESEND_PERIOD, STOP_TIME, UPDATE_FREQ, RouteEngine, set_banner,
+  MANEUVER_TRANSITION_THRESHOLD, RECOMPUTE_HOLD, REROUTE_TIME_MIN, RESUME_TIME, ROUTE_RESEND_PERIOD, START_RESEND_PERIOD, START_TIME, STOP_TIME,
+  UPDATE_FREQ, RouteEngine, set_banner,
 )
 from openpilot.selfdrive.navigation.pmtiles import PMTiles, decode_directory, tile_id
 from openpilot.selfdrive.navigation.renderer import (
@@ -252,8 +254,8 @@ class TestRemoteTiles(TileServerCase):
     count = len(self.server.requests)
     with closing(PMTiles(RemoteTiles())) as archive:
       self.assertEqual(archive.get(0, 0, 0), road_tile())
-    # A second reader revalidates only the header; directories and tiles are shared on disk.
-    self.assertEqual(len(self.server.requests), count + 1)
+    # A second reader finds everything on disk.
+    self.assertEqual(len(self.server.requests), count)
     with patch('openpilot.selfdrive.navigation.tiles.CACHE_LIMIT', 1), closing(RemoteTiles()) as source:
       source.read(1, 2)  # an uncached range is downloaded, then the cache is trimmed to the limit
     self.assertEqual([p.name for p in self.cache.iterdir()], ['version'])
@@ -275,6 +277,7 @@ class TestRemoteTiles(TileServerCase):
         archive.get(0, 0, 0)
     with closing(PMTiles(RemoteTiles())) as archive:  # a new reader starts over on the new version
       self.assertEqual(archive.get(0, 0, 0), road_tile())
+    (self.cache / 'version').unlink()
     self.server.ignore_range = True
     with self.assertRaisesRegex(OSError, '200'):
       RemoteTiles()
@@ -290,7 +293,7 @@ class TestRemoteTiles(TileServerCase):
       self.assertEqual(archive.get(0, 0, 0), road_tile())
     for cached in self.cache.iterdir():
       cached.unlink()
-    with self.assertRaisesRegex(OSError, '^No connection'):
+    with self.assertRaisesRegex(OSError, '^Unable to fetch map tiles$'):
       RemoteTiles()
 
 
@@ -357,9 +360,17 @@ class TestRouteEngine(NavdCase):
       self.now += 1.0
       self.engine.update()
     self.assertEqual(sent(), 1)
-    self.now += ROUTE_RESEND_PERIOD  # and again periodically in seconds, regardless of update frequency
+    self.now += START_RESEND_PERIOD  # and again soon, as mapsd can still be starting
     self.engine.update()
     self.assertEqual(sent(), 2)
+    self.now += START_TIME
+    self.engine.update()
+    self.now += START_RESEND_PERIOD
+    self.engine.update()
+    self.assertEqual(sent(), 3)
+    self.now += ROUTE_RESEND_PERIOD  # then periodically in seconds, regardless of update frequency
+    self.engine.update()
+    self.assertEqual(sent(), 4)
 
   def test_maneuvers_and_rerouting(self):
     self.assertGreaterEqual(UPDATE_FREQ, 5.0)
@@ -525,16 +536,25 @@ class TestRouteEngine(NavdCase):
       self.drive(0)
       self.assertEqual(get.call_count, 2)
 
-  def test_turned_on_without_service(self):
+  def test_turned_on_again(self):
     with patch('requests.get', return_value=self.response):
       self.drive(0)
     self.engine = route_engine(self.sm, self.pm, self.values, clock=lambda: self.now)
-    with patch('requests.get', side_effect=requests.ConnectionError('no service')):
-      self.drive(0.0004, latitude=0.001)  # not at the route
-      self.assertFalse(self.last_message('navInstruction').valid)
-      self.drive(0.0004, seconds=1)
+    with patch('requests.get') as get:
+      self.drive(0.0004, seconds=1)  # still on the route
       self.assertTrue(self.last_message('navInstruction').valid)
-      self.assertEqual(len(self.engine.route), 2)
+      get.assert_not_called()
+    for stopped in (0, RESUME_TIME + 60):
+      stored = time.time() - stopped  # noqa: TID251
+      os.utime(self.stored / 'route.json', (stored, stored))
+      self.engine = route_engine(self.sm, self.pm, self.values, clock=lambda: self.now)
+      with patch('requests.get', side_effect=requests.ConnectionError('no service')) as get:
+        self.drive(0.0004, latitude=0.001, seconds=1)  # not at the route
+        self.assertFalse(self.last_message('navInstruction').valid)
+        get.assert_called_once()
+        self.drive(0.0004, seconds=1)
+        self.assertTrue(self.last_message('navInstruction').valid)
+        self.assertEqual(len(self.engine.route), 2)
 
   def test_stops(self):
     stops = [{'latitude': 0, 'longitude': 0.01 * i} for i in range(1, 4)]
@@ -543,9 +563,10 @@ class TestRouteEngine(NavdCase):
 
     def straight_route(url, **_):
       start, end = ([float(x) for x in point.split(',')] for point in url.split('/')[-1].split(';'))
+      start[1] = 0.0  # on the road
       middle = [(a + b) / 2 for a, b in zip(start, end, strict=True)]
       return mapbox_response([{'geometry': {'coordinates': points}, 'distance': 100, 'duration': 10, 'bannerInstructions': []}
-                              for points in ([start, middle], [middle, end])])
+                              for points in ([start, middle], [middle, end], [end, end])])
 
     with patch('requests.get', side_effect=straight_route) as get:
       self.drive(0)
@@ -565,6 +586,13 @@ class TestRouteEngine(NavdCase):
       self.assertEqual(self.values['NavDestination'], stops[0])
       self.drive(0.0095, latitude=0.003)
       self.assertEqual((self.values['NavDestination'], self.values['NavStops']), (stops[1], stops[2:]))
+
+      self.values['NavDestination'], self.values['NavStops'] = stops[0], stops[1:]
+      self.drive(0.0060)
+      self.drive(0.0090, latitude=0.0005, speed=0.0, seconds=STOP_TIME - 5)  # in the parking lot, off the route
+      self.assertEqual(self.values['NavDestination'], stops[0])
+      self.drive(0.0090, latitude=0.0005, speed=0.0, seconds=10)
+      self.assertEqual(self.values['NavDestination'], stops[1])  # without a way back to it
 
       self.drive(0.0195, speed=0.0)  # the car is turned off at the stop
       self.assertEqual(self.values['NavDestination'], stops[1])

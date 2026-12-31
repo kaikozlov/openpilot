@@ -1,10 +1,12 @@
 import threading
 from collections.abc import Callable
 
+import raylib_nb as rl
+
 from openpilot.cereal import log
 from openpilot.common.params import UnknownKeyName
 from openpilot.common.swaglog import cloudlog
-from openpilot.selfdrive.navigation.destinations import MAX_RECENTS, Places, Stop, clear_trip, get_trip, next_stop, search, set_trip, stop_name
+from openpilot.selfdrive.navigation.destinations import MAX_RECENTS, Places, Stop, clear_trip, get_trip, nav_error, next_stop, search, set_trip, stop_name
 from openpilot.selfdrive.navigation.helpers import latest_gps_source
 from openpilot.selfdrive.navigation.route import local_meters
 from openpilot.selfdrive.ui.mici.onroad.navigation import format_distance, format_duration
@@ -14,6 +16,7 @@ from openpilot.selfdrive.ui.ui_state import device, ui_state
 from openpilot.system.ui.lib.application import gui_app
 from openpilot.system.ui.widgets.scroller import NavScroller
 
+ROUTE_TIME = 3  # seconds until the distance is of a new destination
 SCREEN_TIMEOUT = 20  # seconds. picking a place takes longer than a look at the settings
 MAX_SAVED = 12
 MAX_RESULTS = 6
@@ -43,13 +46,22 @@ def distance_to(stop: Stop, position: tuple[float, float] | None) -> str:
 class TripButton(BigButton):
   """Where the car is going, and how far it is."""
 
+  def __init__(self):
+    super().__init__("", " ")
+    self._destination: Stop | None = None
+    self._changed_at = -ROUTE_TIME
+
   def _get_label_font_size(self):
     return 42
 
   def refresh(self, trip: list[Stop]):
-    self.set_text(stop_name(trip[0]))
+    if trip[0] != self._destination:
+      if self._destination is not None:
+        self._changed_at = rl.get_time()
+      self._destination = trip[0]
+      self.set_text(stop_name(trip[0]))
     details = []
-    if ui_state.started and ui_state.sm.valid['navInstruction'] and ui_state.sm.alive['navInstruction']:
+    if ui_state.started and rl.get_time() - self._changed_at > ROUTE_TIME and ui_state.sm.valid['navInstruction'] and ui_state.sm.alive['navInstruction']:
       instruction = ui_state.sm['navInstruction']
       details.append(f"{format_duration(instruction.timeRemaining)}, {format_distance(max(0, instruction.distanceRemaining))}")
     if len(trip) > 1:
@@ -124,9 +136,9 @@ class ResultsLayout(NavigationScroller):
       answer: list[dict] | str
       try:
         answer = search(query, dongle_id, position, MAX_RESULTS) or "nothing found"
-      except Exception:
-        cloudlog.exception("navigation search failed")
-        answer = "no connection"
+      except Exception as e:
+        answer = nav_error(e)
+        cloudlog.error(f"navigation search failed: {type(e).__name__}, {answer}")
       if search_id == self._search_id:
         self._answer = answer
 
@@ -150,12 +162,13 @@ class ResultsLayout(NavigationScroller):
 class NavigationLayoutMici(NavigationScroller):
   def __init__(self):
     super().__init__()
+    self._go_callback: Callable[[], None] | None = None
     self._places = Places()
     self._shown_places: list[dict] = []
     self._trip: list[Stop] = []
     self._last_refresh = 0
 
-    self._trip_btn = TripButton("", " ")
+    self._trip_btn = TripButton()
     self._skip_btn = BigButton("skip this stop")
     self._end_btn = BigButton("end trip")
     self._search_btn = BigButton("search", "address or place")
@@ -172,9 +185,13 @@ class NavigationLayoutMici(NavigationScroller):
       button.set_visible(lambda i=i: i < len(self._shown_places))
       button.set_click_callback(lambda i=i: self._pick(self._shown_places[i]['name'], self._shown_places[i]['stops']))
 
-    self._scroller.add_widgets([self._trip_btn, self._skip_btn, self._end_btn, self._search_btn, *self._place_btns])
+    self._scroller.add_widgets([self._trip_btn, self._search_btn, self._skip_btn, self._end_btn, *self._place_btns])
     self._when = WhenLayout(self._set_trip)
     self._results = ResultsLayout(self._pick)
+
+  def set_go_callback(self, callback: Callable[[], None]):
+    """Called with a new trip while driving, to get back to the road."""
+    self._go_callback = callback
 
   def show_event(self):
     super().show_event()
@@ -215,14 +232,17 @@ class NavigationLayoutMici(NavigationScroller):
       self._set_trip(stops)
 
   def _set_trip(self, stops: list[Stop]):
-    self._change(lambda: set_trip(ui_state.params, stops))
+    self._change(lambda: set_trip(ui_state.params, stops), go=True)
 
-  def _change(self, change: Callable):
+  def _change(self, change: Callable, go: bool = False):
     change()
     ui_state.update_params()
     self._refresh(places=True)
     self._scroller.scroll_panel.set_offset(0.0)
-    gui_app.pop_widgets_to(self)
+    if go and ui_state.started and self._go_callback is not None:
+      self._go_callback()
+    else:
+      gui_app.pop_widgets_to(self)
 
 
 class StopsLayout(NavigationScroller):

@@ -82,6 +82,7 @@ class MiciMainLayout(Scroller):
     )
     for layout in (self._car_onroad_layout, self._body_onroad_layout):
       layout.set_click_callback(lambda: self._scroll_to(self._home_layout))
+    self._settings_layout.navigation_panel.set_go_callback(lambda: gui_app.pop_widgets_to(self, lambda: self._scroll_to(self._onroad_layout)))
     self._car_onroad_layout.set_navigation_callback(lambda: gui_app.push_widget(self._settings_layout.navigation_panel))
 
     device.add_interactive_timeout_callback(self._on_interactive_timeout)

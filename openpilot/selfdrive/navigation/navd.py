@@ -20,7 +20,10 @@ REROUTE_DISTANCE = 25.0  # meters from the destination, once reached, before the
 MANEUVER_TRANSITION_THRESHOLD = 15.0  # meters past maneuver anchor, matching training hold_past_m
 REROUTE_TIME_MIN = 1.0  # seconds continuously off-route before triggering a reroute; mapsd hides the old route meanwhile
 ROUTE_RESEND_PERIOD = 10.0  # seconds; a restarted mapsd gets the route within this
+START_RESEND_PERIOD = 2.0  # seconds, for as long as mapsd can be starting
+START_TIME = 30.0  # seconds
 RECOMPUTE_HOLD = 10.0  # seconds between route requests to one destination
+RESUME_TIME = 3 * 60 * 60  # seconds a stored route is as good as a new one, after a stop on the way
 STOP_RADIUS = 150.0  # meters from the destination where a parked car is at it, as in its parking lot
 STOP_LEAVE_DISTANCE = 250.0  # meters from the destination, driving on from there
 STOP_TIME = 30.0  # seconds standing still at the destination, longer than at most lights
@@ -67,6 +70,7 @@ class RouteEngine:
     self.off_route_since: float | None = None
     self.lost = False  # off the route, and no new one yet
     self.last_route_send = -np.inf
+    self.started_at = self.clock()
 
     self.positioned = False  # had a fix since the car turned on
     self.stopped_since: float | None = None  # at the destination
@@ -115,7 +119,8 @@ class RouteEngine:
       cloudlog.exception("navd.failed_to_compute")
     # mapsd dedupes repeats, so a periodic resend is how a restarted mapsd gets the route
     now = self.clock()
-    if self.route is not route or (now - self.last_route_send) >= ROUTE_RESEND_PERIOD:
+    period = START_RESEND_PERIOD if now - self.started_at < START_TIME else ROUTE_RESEND_PERIOD
+    if self.route is not route or (now - self.last_route_send) >= period:
       self.send_route()
       self.last_route_send = now
 
@@ -161,12 +166,19 @@ class RouteEngine:
     if new_destination != self.requested_destination:  # the hold is for retries, not for a change of mind
       self.recompute_hold_until = -np.inf
 
+    if self.route is None and self.requested_destination is None and self.restore_route(new_destination, RESUME_TIME):
+      return  # and if the car is not on it, the next update gets a new one
+
     # Don't recompute when GPS drifts in tunnels
     if not gps_ok and self.step_idx is not None:
       return
 
     now = self.clock()
-    if (self.should_recompute() or new_destination != self.nav_destination) and now >= self.recompute_hold_until:
+    recompute = self.should_recompute()
+    if recompute and self.route is not None and self.stopped_at == new_destination:
+      self.arrive()  # the car was at the stop, and off the route it is in the parking lot or driving on. don't send it back
+      return
+    if (recompute or new_destination != self.nav_destination) and now >= self.recompute_hold_until:
       self.recompute_hold_until = now + RECOMPUTE_HOLD
       self.calculate_route(new_destination)
 
@@ -230,15 +242,18 @@ class RouteEngine:
     except OSError:
       cloudlog.exception("failed to store route")
 
-  def restore_route(self, destination):
+  def restore_route(self, destination, max_age: float = np.inf) -> bool:
     try:
+      age = time.time() - self.stored_route.stat().st_mtime  # noqa: TID251
       stored = json.loads(self.stored_route.read_text())
-      if tuple(stored['destination']) == destination:
-        self.set_route(stored['steps'])
-        self.nav_destination = destination
-        self.lost = True  # until the car is on it
+      if tuple(stored['destination']) != destination or not (max_age == np.inf or 0 <= age < max_age):
+        return False
+      self.set_route(stored['steps'])
+      self.nav_destination = destination
+      self.lost = True  # until the car is on it
+      return True
     except (OSError, ValueError, LookupError, TypeError):
-      pass
+      return False
 
   def send_instruction(self):
     msg = messaging.new_message('navInstruction', valid=True)
@@ -326,7 +341,9 @@ class RouteEngine:
 
     self._ensure_tracker()
     assert self.tracker is not None
-    _, off_route = self.tracker.locate(*self.last_position, self.last_bearing or 0.0, self.last_speed, self.driven_at_fix)
+    progress, off_route = self.tracker.locate(*self.last_position, self.last_bearing or 0.0, self.last_speed, self.driven_at_fix)
+    if progress >= self.tracker.distance[-1] - 1.0 and not self.lost:
+      return False  # past the destination, however slowly: no way back to it
     now = self.clock()
     if off_route:
       if self.off_route_since is None:

@@ -15,10 +15,6 @@ CACHE_LIMIT = 64 * 1024 * 1024
 MERGE_GAP = 256 * 1024  # tiles this close together in the archive are fetched in one range request
 
 
-class NoService(OSError):
-  pass
-
-
 class RemoteTiles:
   def __init__(self):
     self.cache = Path(Paths.comma_home() if PC else '/data') / 'navigation' / 'tiles'
@@ -29,18 +25,14 @@ class RemoteTiles:
     self.expires = 0
     self.etag = None
     self.size = 0
-    version = self.cache / 'version'
-    header_file = self.cache / f'0-{HEADER_LENGTH}'
+    self.version = version = self.cache / 'version'
+    if version.exists() and (self.cache / f'0-{HEADER_LENGTH}').exists():
+      # Without service, the tiles in the cache still make a map. The next fetch finds out if there is a new archive.
+      self.etag, size = version.read_text().rsplit(' ', 1)
+      self.size = int(size)
+      return
     try:
-      try:
-        header = self._fetch(0, HEADER_LENGTH)  # learns the archive's ETag and size
-      except NoService:
-        if not version.exists() or not header_file.exists():
-          raise
-        # without service, the tiles in the cache still make a map
-        self.etag, size = version.read_text().rsplit(' ', 1)
-        self.size = int(size)
-        return
+      header = self._fetch(0, HEADER_LENGTH)  # learns the archive's ETag and size
       if not version.exists() or version.read_text() != f'{self.etag} {self.size}':
         for cached in self.cache.iterdir():  # a new archive has new offsets
           cached.unlink()
@@ -61,6 +53,8 @@ class RemoteTiles:
       if self.etag is not None:
         headers['If-Match'] = self.etag
       with self.session.get(self.url, headers=headers, timeout=10, stream=True) as response:
+        if response.status_code == 412:
+          self.version.unlink(missing_ok=True)
         if response.status_code != 206:
           raise OSError(f'Map tile range request failed ({response.status_code})')
         match = re.fullmatch(r'bytes (\d+)-(\d+)/(\d+)', response.headers.get('Content-Range', ''))
@@ -69,6 +63,7 @@ class RemoteTiles:
         size = int(match[3])
         etag = response.headers.get('ETag')
         if not etag or (self.etag is not None and (etag != self.etag or size != self.size)):
+          self.version.unlink(missing_ok=True)
           raise OSError('Map archive changed during read')
         data = bytearray()
         for chunk in response.iter_content(chunk_size=min(length + 1, 65536)):
@@ -79,8 +74,6 @@ class RemoteTiles:
           raise OSError('Truncated map tile range response')
         self.size, self.etag = size, etag
         return bytes(data)
-    except (requests.ConnectionError, requests.Timeout):
-      raise NoService('No connection to fetch map tiles') from None
     except (requests.RequestException, ValueError, KeyError, TypeError, RuntimeError):
       # requests exceptions contain the signed URL; keep it out of logs.
       raise OSError('Unable to fetch map tiles') from None
