@@ -28,8 +28,8 @@ qcom_opt_deps = []
 if arch == 'comma_arm64':
   lenv.PrependENVPath('PYTHONPATH', Dir('qcom_opt').abspath)
   qcom_opt_deps = [File('qcom_opt/sitecustomize.py'), File('qcom_opt/a6xx_gemm.py')]
-  # AGNOS 21 doesn't ship Qualcomm's shader compiler
-  tg_flags = 'LLVM_QCOM_PATH=/data/libllvm-qcom.so DEV=QCOM IMAGE=1 FLOAT16=1 NOLOCALS=1 JIT_BATCH_SIZE=0 OPENPILOT_HACKS=1 OPENPILOT_QCOM_OPT=1'
+  # AGNOS 21 doesn't ship Qualcomm's shader compiler. DEV=QCOM falls back to IR3 without it, QCOM:CL fails
+  tg_flags = 'LLVM_QCOM_PATH=/data/libllvm-qcom.so DEV=QCOM:CL IMAGE=1 FLOAT16=1 NOLOCALS=1 JIT_BATCH_SIZE=0 OPENPILOT_HACKS=1 OPENPILOT_QCOM_OPT=1'
 else:
   # JIT=2 disables graph batching, which produces incorrect outputs after buffers change.
   # Use Apple's clang for the CPU helper runtime without requiring libLLVM.
