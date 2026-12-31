@@ -29,14 +29,16 @@ STOP_LEAVE_DISTANCE = 250.0  # meters from the destination, driving on from ther
 STOP_TIME = 30.0  # seconds standing still at the destination, longer than at most lights
 
 
-def set_banner(instruction, banners, distance_to_maneuver):
+def set_banner(instruction, banners, distance_to_maneuver, exits=''):
   """Fill the banner fields from the banner to show now: the last one still ahead of the ego, else the first."""
   if not banners:
     return
   banner = next((b for b in reversed(banners) if distance_to_maneuver < b['distanceAlongGeometry']), banners[0])
   instruction.showFull = distance_to_maneuver < banner['distanceAlongGeometry']
   primary = banner['primary']
-  instruction.maneuverPrimaryText = primary.get('text') or ''
+  text = primary.get('text') or ''
+  number = next((c.get('text') for c in primary.get('components') or [] if c.get('type') == 'exit-number'), None) or exits.split(';')[0].strip()
+  instruction.maneuverPrimaryText = text if not number or f'exit {number}'.lower() in text.lower() else f'Exit {number}: {text}'.rstrip(': ')
   instruction.maneuverType = primary.get('type') or ''
   instruction.maneuverModifier = primary.get('modifier') or ''
   if banner.get('secondary') is not None:
@@ -297,7 +299,8 @@ class RouteEngine:
 
     # Current instruction
     msg.navInstruction.maneuverDistance = distance_to_maneuver_along_geometry
-    set_banner(msg.navInstruction, banner_step['bannerInstructions'], distance_to_maneuver_along_geometry)
+    following = self.route[self.step_idx + 1] if self.step_idx + 1 < len(self.route) else {}
+    set_banner(msg.navInstruction, banner_step['bannerInstructions'], distance_to_maneuver_along_geometry, following.get('exits') or '')
 
     # Total remaining distance and time: the rest of this step, then every step after it
     step_len = step_end - step_start

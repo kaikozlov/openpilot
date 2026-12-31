@@ -26,6 +26,7 @@ from openpilot.selfdrive.modeld.helpers import model_nav_heading_half_window, mo
 from openpilot.selfdrive.modeld.modeld import gate_nav_inputs, wide_calib_from_model
 from openpilot.selfdrive.navigation import model_map
 from openpilot.selfdrive.navigation.helpers import GPS_DELAY, CarCourse, DrivenDistance
+from openpilot.selfdrive.navigation.map_view import MANEUVER_COLOR, ROUTE_COLOR, map_view, road_colors
 from openpilot.selfdrive.navigation.mapsd import MODEL_MAP_PERIOD, PREFETCH_DISTANCE, RELOCATE_SECONDS, MapsD, split_route
 from openpilot.selfdrive.navigation.navd import (
   MANEUVER_TRANSITION_THRESHOLD, RECOMPUTE_HOLD, REROUTE_TIME_MIN, RESUME_TIME, ROUTE_RESEND_PERIOD, START_RESEND_PERIOD, START_TIME, STOP_TIME,
@@ -33,11 +34,14 @@ from openpilot.selfdrive.navigation.navd import (
 )
 from openpilot.selfdrive.navigation.pmtiles import PMTiles, decode_directory, tile_id
 from openpilot.selfdrive.navigation.renderer import (
-  MAJOR, MEDIUM, MINOR, SIZE, STREET, TRACK, MapRenderer, display_image, draw_segments, mercator, project, stroke_widths,
+  MAJOR, MEDIUM, MINOR, SIZE, STREET, TRACK, MapRenderer, draw_segments, mercator, project, stroke_widths,
 )
 from openpilot.selfdrive.navigation.route import HEADING_HALF_WINDOW, METERS_PER_DEGREE, RouteTracker
 from openpilot.selfdrive.navigation.tiles import RemoteTiles
 from openpilot.selfdrive.navigation.vector_tile import decode_lines, decode_roads
+from openpilot.selfdrive.navigation.widemapd import DRAW_PERIOD, CachedTiles, WideMap
+from openpilot.selfdrive.navigation.widemapd import METERS_PER_PIXEL as WIDE_METERS_PER_PIXEL
+from openpilot.selfdrive.navigation.widemapd import UPDATE_FREQ as UPDATE_FREQ_WIDE
 
 METER = 1 / 111319.49079327358  # degrees of latitude
 
@@ -352,6 +356,16 @@ class TestRouteEngine(NavdCase):
       instruction = messaging.new_message('navInstruction').navInstruction
       set_banner(instruction, banners, distance)
       self.assertEqual((instruction.maneuverPrimaryText, instruction.maneuverSecondaryText, instruction.showFull), expected)
+
+  def test_exit_number(self):
+    components = [{'type': 'exit', 'text': 'Exit'}, {'type': 'exit-number', 'text': '14A'}]
+    for text, extra, exits, expected in [('CA 75 South', {}, '', 'CA 75 South'), ('CA 75 South', {}, '14A;14B', 'Exit 14A: CA 75 South'),
+                                         ('', {}, '14A', 'Exit 14A'),
+                                         ('CA 75 South', {'components': components}, '', 'Exit 14A: CA 75 South'),
+                                         ('Exit 14A CA 75 South', {'components': components}, '14A', 'Exit 14A CA 75 South')]:
+      instruction = messaging.new_message('navInstruction').navInstruction
+      set_banner(instruction, [{'distanceAlongGeometry': 100, 'primary': {'text': text, **extra}}], 50, exits)
+      self.assertEqual(instruction.maneuverPrimaryText, expected)
 
   def test_route_sent_on_change_and_periodically(self):
     sent = lambda: sum(call.args[0] == 'navRoute' for call in self.pm.send.call_args_list)  # noqa: E731
@@ -897,8 +911,41 @@ class TestModelMap(unittest.TestCase):
     self.assertAlmostEqual(turn[12] * 1000, 300 - 98 - 10 * (GPS_DELAY + 0.15 + 0.1), delta=2)  # where the car is, not the fix
     np.testing.assert_array_equal(arrive[9:12], [0, 0, 1])
     self.assertFalse(numbers[2 * model_map.CHANGE_LEN:].any())
-    image = display_image(model_map.pack(picture, numbers).tobytes()).reshape(SIZE, SIZE)
-    self.assertEqual((image[170, 128], image[188, 128], image[250, 128]), (128, 255, 135))  # the route, the car, the road
+    view = map_view(model_map.pack(picture, numbers).tobytes())
+    for (y, x), color in [((170, 128), ROUTE_COLOR),
+                          ((round(row) + 10, 128), MANEUVER_COLOR), ((250, 128), road_colors(1.0)[135, :3]), ((250, 200), (0, 0, 0))]:
+      np.testing.assert_array_equal(view.image[y, x], (*color, 255))
+    self.assertLess(map_view(model_map.pack(picture, numbers).tobytes(), detail=0.0).image[250, 128, 0], view.image[250, 128, 0] / 2)
+    self.assertEqual([change[1:] for change in view.changes], [('turn', 1), ('arrive', 0)])
+    self.assertAlmostEqual(view.changes[0][0], turn[12] * 1000, places=2)
+
+  def test_wide_map(self):
+    wide_map = WideMap()
+    wide_map.renderer, wide_map.tiles = MagicMock(), MagicMock(current=True)
+    wide_map.renderer.view_tiles.return_value = [(0, 0), (1, 0), (2, 0)]
+    points = mercator(np.array([[0, -0.01], [0, 0.01], [-0.01, 0.001], [0.01, 0.001]]))
+    tiles = {0: (points, np.array([0, 2, 4]), np.array([255, 135], dtype=np.uint8)), 1: None}  # a motorway north, a side street across. the last is not cached
+    wide_map.renderer.model_roads.side_effect = lambda x, y: tiles[x] if x in tiles else CachedTiles._fetch(MagicMock(), x, y)
+    self.car.vEgo = self.gps.speed = 30.0
+    frames = []
+    for i in range(4 * DRAW_PERIOD):
+      self.clock.return_value += 1 / UPDATE_FREQ_WIDE
+      self.gps.latitude = 30 * i / UPDATE_FREQ_WIDE * METER
+      sm = MagicMock(updated={'navRoute': i == 0}, valid=dict.fromkeys(self.messages, True), recv_time=dict.fromkeys(self.messages, self.clock.return_value),
+                     logMonoTime=dict.fromkeys(self.messages, 7))
+      sm.__getitem__.side_effect = self.messages.__getitem__
+      frames.append(wide_map.update(sm))
+      if i == 2 * DRAW_PERIOD:
+        self.car.vEgo = 10.0  # the model's map is enough
+    self.assertEqual([i for i, frame in enumerate(frames) if frame is not None], [DRAW_PERIOD - 1, 2 * DRAW_PERIOD - 1])
+    frame = frames[2 * DRAW_PERIOD - 1]
+    assert frame is not None
+    (roads, route, mark), _ = model_map.unpack(frame[0].tobytes())
+    y = 30 * (2 * DRAW_PERIOD - 1) / UPDATE_FREQ_WIDE + 30 * GPS_DELAY
+    turn = 192 - round((300 - y) / WIDE_METERS_PER_PIXEL)
+    self.assertEqual((roads[100, 128], roads[250, 128], roads[:, 140].any()), (255, 255, False))
+    self.assertEqual((route[turn + 10, 128], route[turn, 150], route[turn - 10, 128], route[215, 128]), (255, 255, 0, 0))
+    self.assertEqual((mark[turn + 2, 128], mark[turn, 150], mark[turn, 160]), (255, 255, 0))
 
   def test_no_map(self):
     self.assertFalse(self.step(speed=1.0)[2])  # the car did not drive yet: its course is not known

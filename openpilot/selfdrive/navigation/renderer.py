@@ -136,17 +136,6 @@ def draw_vehicle(image: np.ndarray):
   draw_segments(image, arrow, np.roll(arrow, -1, axis=0), ARROW_OUTLINE / 2, 0, overlay=True)
 
 
-def display_image(data) -> np.ndarray:
-  """The frame of either kind of model as one of this renderer's, for the screen."""
-  if len(data) < model_map.FRAME_SIZE:
-    return np.frombuffer(data, dtype=np.uint8, count=SIZE * SIZE)
-  (roads, route, _), _ = model_map.unpack(data)
-  image = np.where(abs(roads.astype(int) - ROUTE_INTENSITY) <= 1, ROUTE_INTENSITY + 2, roads).astype(np.uint8)
-  image[route > 127] = ROUTE_INTENSITY
-  draw_vehicle(image)
-  return image.ravel()
-
-
 class MapRenderer:
   def __init__(self, archive: PMTiles):
     self.archive = archive

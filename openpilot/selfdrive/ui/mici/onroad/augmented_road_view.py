@@ -338,10 +338,6 @@ class AugmentedRoadView(CameraView):
     self._long_indicator.render(left_rect)
     self._hud_renderer.render_steering_wheel(left_rect)
 
-  def close(self):
-    self._navigation.close()
-    super().close()
-
   def _switch_stream_if_needed(self, sm):
     if sm['carParams'].openpilotLongitudinalControl and WIDE_CAM in self.available_streams:
       v_ego = sm['carState'].vEgo

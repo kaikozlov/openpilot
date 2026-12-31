@@ -95,7 +95,8 @@ class UIState:
     self.is_release = self.params.get_bool("IsReleaseBranch")
     self.always_on_dm: bool = self.params.get_bool("AlwaysOnDM")
     self.navigation_enabled: bool = self.params.get_bool("NavigationEnabled")
-    self.nav_destination_set: bool = self.params.get("NavDestination") is not None
+    self.nav_destination: dict | None = self.params.get("NavDestination")
+    self.nav_stops_after: int = len(self.params.get("NavStops") or [])
     self.chestnut_present: bool = False
     self.chestnut_compiled: bool = chestnut_compiled()
     self.chestnut_active: bool | None = None
@@ -132,6 +133,10 @@ class UIState:
 
   def add_on_body_changed_callbacks(self, callback: Callable[[], None]):
     self._on_body_changed_callbacks.append(callback)
+
+  @property
+  def nav_destination_set(self) -> bool:
+    return self.nav_destination is not None
 
   @property
   def engaged(self) -> bool:
@@ -264,7 +269,8 @@ class UIState:
     self.always_on_dm = self.params.get_bool("AlwaysOnDM")
     self.personality_param = self.params.get("LongitudinalPersonality", return_default=True)
     self.navigation_enabled = self.params.get_bool("NavigationEnabled")
-    self.nav_destination_set = self.params.get("NavDestination") is not None
+    self.nav_destination = self.params.get("NavDestination")
+    self.nav_stops_after = len(self.params.get("NavStops") or [])
     self.chestnut_active = self.params.get("ChestnutActive")
     self.chestnut_loading = self.params.get_bool("ChestnutLoading")
     self.chestnut_alert = any(self.params.get(k) is not None for k, a in OFFROAD_ALERTS.items() if k.startswith("Offroad_Chestnut") and a["severity"] >= 0)
