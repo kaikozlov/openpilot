@@ -37,10 +37,11 @@ def car_position() -> tuple[float, float] | None:
 
 
 def distance_to(stop: Stop, position: tuple[float, float] | None) -> str:
+  """In a straight line, to tell search results apart."""
   if position is None:
     return ""
   east, north = local_meters([stop['longitude'], stop['latitude']], position)
-  return format_distance(float((east ** 2 + north ** 2) ** 0.5))
+  return "~" + format_distance(float((east ** 2 + north ** 2) ** 0.5))
 
 
 class TripButton(BigButton):
@@ -204,11 +205,10 @@ class NavigationLayoutMici(NavigationScroller):
       self._skip_btn.set_value(f"on to {stop_name(self._trip[1])}" if len(self._trip) > 1 else "")
     if places:
       self._shown_places = self._places.load()[:len(self._place_btns)]
-      position = car_position()
       for button, place in zip(self._place_btns, self._shown_places, strict=False):
         button.set_text(place['name'])
         stops = place['stops']
-        button.set_value(f"{len(stops)} stops, to {stop_name(stops[-1])}" if len(stops) > 1 else distance_to(stops[0], position) or "go")
+        button.set_value(f"{len(stops)} stops, to {stop_name(stops[-1])}" if len(stops) > 1 else "")
 
   def _update_state(self):
     super()._update_state()
@@ -250,9 +250,8 @@ class StopsLayout(NavigationScroller):
 
   def __init__(self, trip: list[Stop]):
     super().__init__()
-    position = car_position()
     for i, stop in enumerate(trip):
-      button = BigButton(stop_name(stop), f"stop {i + 1}" + (f", {distance}" if (distance := distance_to(stop, position)) else ""))
+      button = BigButton(stop_name(stop), f"stop {i + 1}")
       button.set_click_callback(lambda i=i: self._go(trip[i:]))
       self._scroller.add_widget(button)
 
