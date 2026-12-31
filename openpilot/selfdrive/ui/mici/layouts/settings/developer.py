@@ -87,7 +87,7 @@ class DeveloperLayoutMici(NavScroller):
                                         description="Use alpha openpilot longitudinal control instead of stock ACC. This may disable Automatic Emergency " +
                                                     "Braking (AEB).")
     self._navigation_toggle = BigParamControl("navigation (alpha)", "NavigationEnabled",
-                                              description="Turn-by-turn navigation with a route map. Set a destination from comma connect.")
+                                              description="Turn-by-turn navigation with a route map. Pick a place in settings, or tap the map.")
     self._tss3_oracle_auto_toggle = BigParamControl(
       "auto-arm TSS3 oracle", "Tss3OracleAutoArm",
       description="TSS3 Toyota platforms. Preserves normal sleep behavior while OFF, then starts the volatile RAM-oracle bringup on " +

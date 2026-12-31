@@ -26,8 +26,15 @@ MAP_COLORS[ROUTE_INTENSITY - 1:ROUTE_INTENSITY + 2] = (72, 235, 132)
 def format_distance(meters: float) -> str:
   """m / ft under 1000 m / 300 m, km / mi beyond."""
   if ui_state.is_metric:
-    return f'{round(meters / 10) * 10} m' if meters < 1000 else f'{meters / 1000:.1f} km'
-  return f'{round(meters * CV.METER_TO_FOOT / 50) * 50} ft' if meters < 300 else f'{meters * CV.METER_TO_MILE:.1f} mi'
+    near, far, unit = f'{round(meters / 10) * 10} m' if meters < 1000 else '', meters / 1000, 'km'
+  else:
+    near, far, unit = f'{round(meters * CV.METER_TO_FOOT / 50) * 50} ft' if meters < 300 else '', meters * CV.METER_TO_MILE, 'mi'
+  return near or (f'{far:.1f} {unit}' if far < 10 else f'{far:.0f} {unit}')
+
+
+def format_duration(seconds: float) -> str:
+  minutes = max(1, round(seconds / 60))
+  return f'{minutes} min' if minutes < 60 else f'{minutes // 60}h {minutes % 60:02}m'
 
 
 class NavigationPanel(Widget):
@@ -112,7 +119,7 @@ class NavigationPanel(Widget):
     if self.routing:
       seconds = max(0, instruction.timeRemaining)
       remaining = max(0, instruction.distanceRemaining)
-      self._eta_label.set_text(f'{max(1, round(seconds / 60))} min / {format_distance(remaining)}')
+      self._eta_label.set_text(f'{format_duration(seconds)} / {format_distance(remaining)}')
       self._eta_label.render(rl.Rectangle(x+9, y+rect.height-45, rect.width-18, 40))
 
   def _unload_texture(self):

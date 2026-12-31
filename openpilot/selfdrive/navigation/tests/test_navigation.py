@@ -1,5 +1,6 @@
 import gzip
 import io
+import itertools
 import json
 import pickle
 import re
@@ -24,9 +25,9 @@ from openpilot.selfdrive.modeld.helpers import model_nav_heading_half_window, mo
 from openpilot.selfdrive.modeld.modeld import gate_nav_inputs, wide_calib_from_model
 from openpilot.selfdrive.navigation import model_map
 from openpilot.selfdrive.navigation.helpers import GPS_DELAY, CarCourse, DrivenDistance
-from openpilot.selfdrive.navigation.mapsd import MODEL_MAP_PERIOD, MapsD
+from openpilot.selfdrive.navigation.mapsd import MODEL_MAP_PERIOD, PREFETCH_DISTANCE, RELOCATE_SECONDS, MapsD, split_route
 from openpilot.selfdrive.navigation.navd import (
-  MANEUVER_TRANSITION_THRESHOLD, RECOMPUTE_HOLD, REROUTE_TIME_MIN, ROUTE_RESEND_PERIOD, UPDATE_FREQ, RouteEngine, set_banner,
+  MANEUVER_TRANSITION_THRESHOLD, RECOMPUTE_HOLD, REROUTE_TIME_MIN, ROUTE_RESEND_PERIOD, STOP_TIME, UPDATE_FREQ, RouteEngine, set_banner,
 )
 from openpilot.selfdrive.navigation.pmtiles import PMTiles, decode_directory, tile_id
 from openpilot.selfdrive.navigation.renderer import (
@@ -104,10 +105,19 @@ def mapbox_response(steps):
 def route_engine(sm, pm, values, clock=time.monotonic):
   params = MagicMock()
   params.get.side_effect = values.get
+  params.put.side_effect = lambda key, value, block: values.__setitem__(key, value)
   params.remove.side_effect = lambda key: values.pop(key, None)
-  with patch('openpilot.selfdrive.navigation.navd.Api') as api:
-    api.return_value.get_token.return_value = 'test-token'
-    return RouteEngine(sm, pm, params=params, clock=clock)
+  return RouteEngine(sm, pm, params=params, clock=clock)
+
+
+class NavdCase(unittest.TestCase):
+  """The comma API and the stored route stubbed."""
+
+  def setUp(self):
+    super().setUp()
+    self.stored = Path(self.enterContext(tempfile.TemporaryDirectory()))
+    self.enterContext(patch('openpilot.selfdrive.navigation.navd.navigation_path', return_value=self.stored))
+    self.enterContext(patch('openpilot.selfdrive.navigation.navd.nav_api', return_value=('https://api.commadotai.com/v1/nav', 'test-token')))
 
 
 class RangeServer(ThreadingHTTPServer):
@@ -147,6 +157,7 @@ class TileServerCase(unittest.TestCase):
   """Serves a leaf-directory archive over HTTP range requests, with the comma API and tile cache stubbed."""
 
   def setUp(self):
+    super().setUp()
     self.directory = tempfile.TemporaryDirectory()
     self.addCleanup(self.directory.cleanup)
     self.cache = Path(self.directory.name) / 'navigation' / 'tiles'
@@ -167,7 +178,7 @@ class TileServerCase(unittest.TestCase):
     self.enterContext(patch('openpilot.selfdrive.navigation.tiles.Paths.comma_home', return_value=self.directory.name))
 
 
-class TestEndToEnd(TileServerCase):
+class TestEndToEnd(TileServerCase, NavdCase):
   def test_navd_to_map_frames(self):
     """navd routes a destination over messaging; mapsd fetches tiles over HTTP and renders map frames."""
     destination = {'latitude': 0.01, 'longitude': 0}
@@ -271,12 +282,24 @@ class TestRemoteTiles(TileServerCase):
     with self.assertRaisesRegex(OSError, '^Unable to fetch map tiles$'):  # the signed URL stays out of the error
       RemoteTiles()
 
+  def test_without_service(self):
+    with closing(PMTiles(RemoteTiles())) as archive:
+      self.assertEqual(archive.get(0, 0, 0), road_tile())
+    self.api.get.side_effect = requests.ConnectionError(self.url)
+    with closing(PMTiles(RemoteTiles())) as archive:  # the cache still makes a map
+      self.assertEqual(archive.get(0, 0, 0), road_tile())
+    for cached in self.cache.iterdir():
+      cached.unlink()
+    with self.assertRaisesRegex(OSError, '^No connection'):
+      RemoteTiles()
 
-class TestRouteEngine(unittest.TestCase):
+
+class TestRouteEngine(NavdCase):
   def setUp(self):
+    super().setUp()
     self.pm = MagicMock()
     self.now = 100.0
-    self.values = {'NavDestination': {'latitude': 0, 'longitude': 0.002}, 'LanguageSetting': 'main_en'}
+    self.values: dict = {'NavDestination': {'latitude': 0, 'longitude': 0.002}, 'LanguageSetting': 'main_en'}
     self.sm = MagicMock()
     self.sm.valid = dict.fromkeys(('gpsLocation', 'gpsLocationExternal'), True)
     self.sm.logMonoTime = dict.fromkeys(self.sm.valid, time.monotonic_ns())
@@ -465,14 +488,95 @@ class TestRouteEngine(unittest.TestCase):
     self.engine.send_instruction()
     self.assertAlmostEqual(self.last_message('navInstruction').navInstruction.maneuverDistance, 0.0005 * METERS_PER_DEGREE - 5, delta=0.01)
 
-  def test_failed_request_clears_route(self):
-    self.load_route()
-    self.response.raise_for_status.side_effect = requests.HTTPError('test failure')
-    self.load_route()
+  def drive(self, longitude, speed=8.0, seconds=0.0, latitude=0.0):
+    """A second after another at a place, with whatever requests.get gives."""
+    self.sm.__getitem__.return_value = SimpleNamespace(hasFix=True, latitude=latitude, longitude=longitude, bearingDeg=90, speed=speed, vEgo=speed)
+    self.engine.driven = MagicMock(at_fix=lambda _: self.now * 1000, since_fix=lambda _: 0.0)
+    for _ in range(int(seconds) + 1):
+      self.now += 1.0
+      self.engine.update()
+
+  def test_failed_request(self):
+    failure = patch('requests.get', side_effect=requests.ConnectionError('no service'))
+    with patch('requests.get', return_value=self.response):
+      self.drive(0, seconds=RECOMPUTE_HOLD)
+    self.assertTrue(self.last_message('navInstruction').valid)
+    route = self.engine.route
+    with failure as get:
+      self.drive(0.0005, latitude=0.001, seconds=3)  # off the route without service: no instruction, but the route is kept
+      self.assertFalse(self.last_message('navInstruction').valid)
+      self.assertIs(self.engine.route, route)
+      self.assertEqual(get.call_count, 1)
+      self.drive(0.0005, latitude=0.001, seconds=RECOMPUTE_HOLD)  # retried
+      self.assertEqual(get.call_count, 2)
+      self.drive(0.0015)  # back on it further on
+      self.assertTrue(self.last_message('navInstruction').valid)
+      self.assertEqual(self.engine.step_idx, 1)
+      self.values['NavDestination'] = {'latitude': 1, 'longitude': 1}  # a route to another place is no use
+      self.drive(0.0015)
     self.assertIsNone(self.engine.route)
     self.assertEqual(len(self.last_message('navRoute').navRoute.coordinates), 0)
-    self.engine.send_instruction()
     self.assertFalse(self.last_message('navInstruction').valid)
+
+  def test_new_destination_is_not_held(self):
+    with patch('requests.get', return_value=self.response) as get:
+      self.drive(0)
+      self.values['NavDestination'] = {'latitude': 0, 'longitude': 0.0021}
+      self.drive(0)
+      self.assertEqual(get.call_count, 2)
+
+  def test_turned_on_without_service(self):
+    with patch('requests.get', return_value=self.response):
+      self.drive(0)
+    self.engine = route_engine(self.sm, self.pm, self.values, clock=lambda: self.now)
+    with patch('requests.get', side_effect=requests.ConnectionError('no service')):
+      self.drive(0.0004, latitude=0.001)  # not at the route
+      self.assertFalse(self.last_message('navInstruction').valid)
+      self.drive(0.0004, seconds=1)
+      self.assertTrue(self.last_message('navInstruction').valid)
+      self.assertEqual(len(self.engine.route), 2)
+
+  def test_stops(self):
+    stops = [{'latitude': 0, 'longitude': 0.01 * i} for i in range(1, 4)]
+    self.values['NavDestination'] = {'latitude': 0, 'longitude': 0.002}
+    self.values['NavStops'] = stops
+
+    def straight_route(url, **_):
+      start, end = ([float(x) for x in point.split(',')] for point in url.split('/')[-1].split(';'))
+      middle = [(a + b) / 2 for a, b in zip(start, end, strict=True)]
+      return mapbox_response([{'geometry': {'coordinates': points}, 'distance': 100, 'duration': 10, 'bannerInstructions': []}
+                              for points in ([start, middle], [middle, end])])
+
+    with patch('requests.get', side_effect=straight_route) as get:
+      self.drive(0)
+      self.drive(0.0012)
+      self.drive(0.00215)
+      self.assertEqual(self.values['NavStops'], stops)
+      self.drive(0.0024)  # past the end of the route: on to the next stop
+      self.assertEqual((self.values['NavDestination'], self.values['NavStops']), (stops[0], stops[1:]))
+      self.assertIsNone(self.engine.route)
+      self.drive(0.0024)
+      self.assertTrue(get.call_args.args[0].endswith(';0.01,0'))
+
+      self.drive(0.0095, speed=0.0, seconds=STOP_TIME - 5)  # a light by the stop
+      self.drive(0.0060)
+      self.assertEqual(self.values['NavDestination'], stops[0])
+      self.drive(0.0095, speed=0.0, seconds=STOP_TIME + 1)  # parked there, without reaching the end of the route
+      self.assertEqual(self.values['NavDestination'], stops[0])
+      self.drive(0.0095, latitude=0.003)
+      self.assertEqual((self.values['NavDestination'], self.values['NavStops']), (stops[1], stops[2:]))
+
+      self.drive(0.0195, speed=0.0)  # the car is turned off at the stop
+      self.assertEqual(self.values['NavDestination'], stops[1])
+      self.engine = route_engine(self.sm, self.pm, self.values, clock=lambda: self.now)
+      self.drive(0.0195, speed=0.0)
+      self.assertEqual((self.values['NavDestination'], self.values['NavStops']), (stops[2], []))
+      self.engine = route_engine(self.sm, self.pm, self.values, clock=lambda: self.now)
+      self.drive(0.0250, speed=0.0)  # turned off on the way: nothing changes
+      self.assertEqual(self.values['NavDestination'], stops[2])
+      self.engine = route_engine(self.sm, self.pm, self.values, clock=lambda: self.now)
+      self.drive(0.0300, speed=0.0)  # and the last stop ends the trip
+      self.assertEqual(self.values.keys() & {'NavDestination', 'NavStops'}, set())
 
   def test_gps_source(self):
     fixes = {'gpsLocation': SimpleNamespace(hasFix=True, latitude=1, longitude=1, bearingDeg=180, speed=0.0),
@@ -489,6 +593,33 @@ class TestRouteEngine(unittest.TestCase):
       self.sm.recv_time = dict.fromkeys(self.sm.valid, time.monotonic() - 3)  # or stale
       self.engine.update()
       self.assertEqual(self.engine.last_position, (2, 2))
+
+
+class TestLongRoutes(TileServerCase):
+  def test_split(self):
+    route = np.column_stack([np.zeros(101), np.linspace(0, 1, 101)])  # 111 km
+    parts = split_route(route)
+    self.assertEqual(len(parts), int(METERS_PER_DEGREE // PREFETCH_DISTANCE) + 1)
+    for before, after in itertools.pairwise(parts):
+      np.testing.assert_array_equal(before[-1], after[0])
+    np.testing.assert_array_equal(np.concatenate([parts[0], *(part[1:] for part in parts[1:])]), route)
+    self.assertEqual(len(split_route(route[:2])), 1)
+    self.assertEqual(len(split_route(np.array([[0, 0], [0, 1]]))), 1)  # one long straight
+
+  def test_back_on_the_route_further_on(self):
+    mapsd = MapsD(nav_mode='')
+    mapsd.route = np.column_stack([np.linspace(0, 0.1, 101), np.zeros(101)])
+    mapsd.start_route()
+    assert mapsd.tracker is not None
+    mapsd.tracker.locate(0.001, 0, 90, 8.0)
+    now = time.monotonic()
+    for elapsed in (0, RELOCATE_SECONDS + 1):
+      _, off_route = mapsd.tracker.locate(0.05, 0, 90, 8.0)
+      self.assertTrue(off_route)
+      with patch('openpilot.selfdrive.navigation.mapsd.time.monotonic', return_value=now + elapsed):
+        mapsd.check_route(off_route)
+    assert mapsd.tracker is not None
+    self.assertFalse(mapsd.tracker.locate(0.05, 0, 90, 8.0)[1])
 
 
 class TestTiles(unittest.TestCase):

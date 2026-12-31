@@ -1,7 +1,10 @@
 #!/usr/bin/env python3
+import itertools
 import math
 import os
+import threading
 import time
+from contextlib import closing
 from pathlib import Path
 
 import numpy as np
@@ -17,14 +20,48 @@ from openpilot.selfdrive.navigation import model_map
 from openpilot.selfdrive.navigation.helpers import CarCourse, DrivenDistance, latest_gps_source
 from openpilot.selfdrive.navigation.pmtiles import PMTiles
 from openpilot.selfdrive.navigation.renderer import SIZE, VIEW_RADIUS, MapRenderer
-from openpilot.selfdrive.navigation.route import HEADING_HALF_WINDOW, RouteTracker, global_position, local_meters
+from openpilot.selfdrive.navigation.route import HEADING_HALF_WINDOW, RouteTracker, cumulative_distance, global_position, local_meters
 from openpilot.selfdrive.navigation.tiles import RemoteTiles
 
 GearShifter = car.CarState.GearShifter
 
 RETRY_SECONDS = 10
+RELOCATE_SECONDS = 10  # off the route
+PREFETCH_DISTANCE = 20000  # meters of route
 MODEL_MAP_PERIOD = 4  # updates from one model_map to the next: the model reads them at 5 Hz, and they take longer to draw
 MODEL_MAP_LEAD = 0.1  # seconds, half of that
+
+
+def split_route(route: np.ndarray) -> list[np.ndarray]:
+  """Parts of about PREFETCH_DISTANCE, from the start. Each starts at the point where the last one ends."""
+  distance = cumulative_distance(route)
+  cuts = np.unique(np.r_[0, np.searchsorted(distance, np.arange(PREFETCH_DISTANCE, distance[-1], PREFETCH_DISTANCE)), len(route) - 1])
+  return [route[start:end + 1] for start, end in itertools.pairwise(cuts)]
+
+
+class RoutePrefetch:
+  """Caches the tiles of the rest of a long route in the background, while there is service."""
+  def __init__(self, parts: list[np.ndarray], radius: float):
+    self.parts = parts
+    self.radius = radius
+    self.stopped = threading.Event()
+    threading.Thread(target=self._run, daemon=True).start()
+
+  def _run(self):
+    done = 0
+    while not self.stopped.is_set() and done < len(self.parts):
+      try:
+        with closing(PMTiles(RemoteTiles())) as archive:
+          renderer = MapRenderer(archive)
+          while not self.stopped.is_set() and done < len(self.parts):
+            renderer.prefetch(self.parts[done], self.radius)
+            done += 1
+      except Exception:
+        cloudlog.exception('mapsd.prefetch_failed')
+        self.stopped.wait(RETRY_SECONDS)
+
+  def stop(self):
+    self.stopped.set()
 
 
 class MapsD:
@@ -42,6 +79,8 @@ class MapsD:
     self.tracker = None
     self.route = np.empty((0, 2))
     self.prefetched = False
+    self.prefetch: RoutePrefetch | None = None
+    self.off_route_since: float | None = None
     self.retry_at = 0.0
     self.driven = DrivenDistance()
     self._explicit_window = heading_half_window
@@ -60,6 +99,22 @@ class MapsD:
       return meta_w
     return HEADING_HALF_WINDOW
 
+  def start_route(self):
+    """Progress along the route starts over: the car can be anywhere on it."""
+    self.tracker = RouteTracker(self.route, self.heading_half_window) if len(self.route) >= 2 else None
+    self.place = model_map.RoutePlace(self.tracker) if self.tracker is not None else None
+    self.off_route_since = None
+
+  def check_route(self, off_route: bool):
+    """The tracker only looks around its last place. Without service there is no new route, and the car can come back to this one further on."""
+    now = time.monotonic()
+    if not off_route:
+      self.off_route_since = None
+    elif self.off_route_since is None:
+      self.off_route_since = now
+    elif now - self.off_route_since >= RELOCATE_SECONDS:
+      self.start_route()
+
   def draw_model_map(self, gps, recv_time: float) -> np.ndarray | None:
     """The frame of model_map, at the car's own place and in its course. None without a usable map."""
     assert self.tracker is not None and self.place is not None and self.renderer is not None
@@ -72,6 +127,7 @@ class MapsD:
     longitude, latitude = global_position(ahead, [gps.longitude, gps.latitude])
     s = self.place.update(longitude, latitude, self.course.degrees, self.driven.at_fix(recv_time) + moved)
     distance = self.tracker.distance
+    self.check_route(off_route)
     if off_route or s >= distance[-1]:
       return None
     roads = self.renderer.roads_around(longitude, latitude)
@@ -100,8 +156,7 @@ class MapsD:
       route = np.array([(c.longitude, c.latitude) for c in sm['navRoute'].coordinates], dtype=np.float64).reshape((-1, 2))
       if not np.array_equal(route, self.route):
         self.route = route
-        self.tracker = RouteTracker(route, self.heading_half_window) if len(route) >= 2 else None  # progress along the route starts over
-        self.place = model_map.RoutePlace(self.tracker) if self.tracker is not None else None
+        self.start_route()
         self.changes = model_map.road_changes(sm['navRoute'].maneuvers, self.tracker.distance) if self.tracker is not None else []
         self.prefetched = False
     self.v_ego = sm['carState'].vEgo
@@ -121,9 +176,12 @@ class MapsD:
         if self.renderer is None:
           self.renderer = MapRenderer(PMTiles(RemoteTiles()))
         if not self.prefetched:
-          # TODO: fetch the tiles more intelligently on demand
-          # Every tile the route can show is fetched up front, so each render below is a cache hit.
-          self.renderer.prefetch(self.route, model_map.ROADS_RADIUS if self.model_map else VIEW_RADIUS)
+          # The tiles ahead are fetched first, and the rest of a long route while driving, so each render below is a cache hit.
+          near, *rest = split_route(self.route)
+          radius = model_map.ROADS_RADIUS if self.model_map else VIEW_RADIUS
+          self.renderer.prefetch(near, radius)
+          self.stop_prefetch()
+          self.prefetch = RoutePrefetch(rest, radius) if rest else None
           self.prefetched = True
         if source is not None:
           gps = sm[source]
@@ -134,6 +192,7 @@ class MapsD:
           progress, off_route = self.tracker.locate(gps.longitude, gps.latitude, gps.bearingDeg, gps.speed, self.driven.at_fix(sm.recv_time[source]))
           pose = self.tracker.pose(progress + self.driven.since_fix(sm.recv_time[source]))
           image, valid = self.renderer.render(*pose, self.route)
+          self.check_route(off_route)
           if valid and not off_route:
             return image, sm.logMonoTime[source]
     except Exception:  # a failed fetch, or a corrupt cached tile
@@ -142,7 +201,13 @@ class MapsD:
       self.retry_at = now + RETRY_SECONDS
     return np.zeros(self.frame_size, dtype=np.uint8), 0
 
+  def stop_prefetch(self):
+    if self.prefetch is not None:
+      self.prefetch.stop()
+      self.prefetch = None
+
   def close(self):
+    self.stop_prefetch()
     if self.renderer is not None:
       self.renderer.archive.close()
     self.renderer = None

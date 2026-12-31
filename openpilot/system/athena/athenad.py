@@ -43,6 +43,7 @@ from openpilot.common.utils import CallbackReader, get_upload_stream
 from openpilot.common.params import Params
 from openpilot.common.realtime import set_core_affinity
 from openpilot.common.hardware import HARDWARE, PC
+from openpilot.selfdrive.navigation.destinations import clear_trip, set_trip
 from openpilot.system.loggerd.config import CAMERA_FPS, SEGMENT_LENGTH
 from openpilot.system.loggerd.xattr_cache import getxattr, setxattr
 from openpilot.tools.lib.helpers import RE
@@ -749,13 +750,13 @@ def cancelUpload(upload_id: str | list[str]) -> dict[str, int | str]:
 
 @dispatcher.add_method(latitude=number(-90, 90), longitude=number(-180, 180))
 def setNavDestination(latitude: float, longitude: float) -> dict[str, int | str]:
-  Params().put("NavDestination", {"latitude": latitude, "longitude": longitude}, block=True)
+  set_trip(Params(), [{"latitude": latitude, "longitude": longitude}])
   return {"success": 1}
 
 
 @dispatcher.add_method
 def clearNavDestination() -> dict[str, int]:
-  Params().remove("NavDestination")
+  clear_trip(Params())
   return {"success": 1}
 
 
