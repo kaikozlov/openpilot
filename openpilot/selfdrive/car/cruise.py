@@ -50,6 +50,11 @@ def get_speed_limit_target(speed_limit: float, offset_kph: int, is_metric: bool)
   return float(np.clip(round(target, 1), V_CRUISE_MIN, V_CRUISE_MAX))
 
 
+def is_speed_for_limit(v_cruise: float, target: float, last_target: float) -> bool:
+  """Whether a speed the driver set is their speed for a limit. Below a higher limit they are still on the way up to it"""
+  return abs(target - v_cruise) <= LIMIT_DRIVER_CHANGE and not v_cruise < target > last_target > 0
+
+
 class SpeedLimitSource:
   """A limit once it has stayed for a moment"""
   def __init__(self):
@@ -83,12 +88,12 @@ class SpeedLimitCruise:
     self._sources = (0., 0.)
     self._differ_distance = 0.  # m
     self._asked = 0.  # the last disputed one offered
-    self._used = 0.  # the last target set or offered
+    self.used = 0.  # the last target set or offered
     self._offer_frames = 0
 
   @property
   def is_new(self) -> bool:
-    return self.target != self._used
+    return self.target != self.used
 
   @property
   def sign(self) -> float:
@@ -125,12 +130,12 @@ class SpeedLimitCruise:
       self.disputed = self._asked = 0.
 
     if not self.target:
-      self._used = 0.
+      self.used = 0.
 
   def use(self, speed: float | None) -> float | None:
     """The target if it is near a speed, otherwise it is offered. Without a speed to compare it to, the target"""
     self.withdraw()
-    self._used = self.target
+    self.used = self.target
     if speed is None or abs(self.target - speed) <= LIMIT_MAX_CHANGE:
       return self.target
     self._offer(self.target)
@@ -162,9 +167,9 @@ class SpeedLimitCruise:
     """A driver who sets the speed for the disputed limit goes by that one"""
     if v_cruise == self.offer:
       self.withdraw()
-    difference = abs(self.disputed - v_cruise)
-    if self.disputed and difference <= LIMIT_DRIVER_CHANGE and (not self.target or difference < abs(self.target - v_cruise)):
-      self.target = self._used = self.disputed
+    closer = not self.target or abs(self.disputed - v_cruise) < abs(self.target - v_cruise)
+    if self.disputed and closer and is_speed_for_limit(v_cruise, self.disputed, self.target):
+      self.target = self.used = self.disputed
       self.disputed = self._asked = next(target for target in self._sources if target != self.target)
 
   def withdraw(self) -> None:
@@ -206,7 +211,7 @@ class VCruiseHelper:
         self._update_v_cruise_non_pcm(CS, enabled, is_metric)
         if self.v_cruise_kph != self.v_cruise_kph_last:
           self.speed_limit.driver_set(self.v_cruise_kph)
-        self._update_v_cruise_speed_limit(enabled)
+        self._update_v_cruise_speed_limit(CS, enabled)
         self.v_cruise_cluster_kph = self.v_cruise_kph
         self.update_button_timers(CS, enabled)
       else:
@@ -222,7 +227,7 @@ class VCruiseHelper:
       self.v_cruise_kph = V_CRUISE_UNSET
       self.v_cruise_cluster_kph = V_CRUISE_UNSET
 
-  def _update_v_cruise_speed_limit(self, enabled):
+  def _update_v_cruise_speed_limit(self, CS, enabled):
     if not enabled:
       self.speed_limit.withdraw()
       self.speed_limit.ask_again()
@@ -230,8 +235,12 @@ class VCruiseHelper:
     elif not self.enabled_last:  # initialize_v_cruise uses it when enabling
       pass
     elif self.speed_limit.is_new:
-      target = self.speed_limit.use(self.v_cruise_kph if self.v_cruise_kph != self.default_v_cruise_kph else None)
-      by_driver = self.frames_since_button * DT_CTRL < LIMIT_DRIVER_TIME and abs(self.speed_limit.target - self.v_cruise_kph) <= LIMIT_DRIVER_CHANGE
+      limit_target = self.speed_limit.target
+      by_driver = self.frames_since_button * DT_CTRL < LIMIT_DRIVER_TIME and is_speed_for_limit(self.v_cruise_kph, limit_target, self.speed_limit.used)
+      speed = self.v_cruise_kph if self.v_cruise_kph != self.default_v_cruise_kph else None
+      if speed is not None and CS.gasPressed and limit_target > speed:  # the driver speeds up for it already
+        speed = max(speed, min(CS.vEgo * CV.MS_TO_KPH, limit_target))
+      target = self.speed_limit.use(speed)
       if target is not None and not by_driver:
         self.v_cruise_kph = target
       self.default_v_cruise_kph = 0.

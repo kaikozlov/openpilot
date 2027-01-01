@@ -166,10 +166,10 @@ class TestSpeedLimit(OpenpilotTestCase):
     self.v_ego = 0
     self.drive(1)
 
-  def drive(self, seconds, limit=0, v_ego=None, button=None, pressed=False, route=0):
+  def drive(self, seconds, limit=0, v_ego=None, button=None, pressed=False, route=0, gas=False):
     self.v_ego = self.v_ego if v_ego is None else v_ego
     for i in range(round(seconds / DT_CTRL)):
-      CS = car.CarState(cruiseState={"available": True}, vEgo=self.v_ego * CV.MPH_TO_MS)
+      CS = car.CarState(cruiseState={"available": True}, vEgo=self.v_ego * CV.MPH_TO_MS, gasPressed=gas)
       if button is not None and i == 0:
         CS.buttonEvents = [ButtonEvent(type=button, pressed=pressed)]
       offset_kph = None if self.offset is None else round(self.offset * CV.MPH_TO_KPH)
@@ -374,6 +374,30 @@ class TestSpeedLimit(OpenpilotTestCase):
         assert (self.set_speed, self.offer) == (other, 0)
         self.drive(2, 60, route=60)
         assert self.set_speed == 60
+
+  def test_speeding_up_for_a_higher_limit(self):
+    up = ButtonType.accelCruise
+    hold = CRUISE_LONG_PRESS * DT_CTRL + 0.1
+    for route in (0, 35):  # the map may be later than the sign
+      for gas in (False, True):
+        with self.subTest(route=route, gas=gas):
+          self.start_on_highway(35, 35)
+          self.drive(10, 35, route=route)
+          self.press(up, 35, seconds=hold, route=route)
+          self.drive(0.3, 50, v_ego=43, route=route, gas=gas)
+          self.press(up, 50, seconds=hold, route=route)
+          assert self.set_speed == 45  # on the way, not a speed for the 50
+          self.drive(3, 50, route=50 if route else 0, gas=gas)
+          assert (self.set_speed, self.offer) == (50, 0)
+
+    self.start_on_highway(35, 35)
+    self.drive(3, 60, v_ego=45, route=60)  # far from the set speed
+    assert (self.set_speed, self.offer) == (35, 60)
+    self.start_on_highway(35, 35)
+    self.drive(3, 60, v_ego=45, route=60, gas=True)  # not from the speed the driver is already at
+    assert (self.set_speed, self.offer) == (60, 0)
+    self.drive(3, 35, v_ego=60, route=35, gas=True)
+    assert (self.set_speed, self.offer) == (60, 35)
 
   def test_answer_an_offer(self):
     down, up = ButtonType.decelCruise, ButtonType.accelCruise
