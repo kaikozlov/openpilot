@@ -27,7 +27,7 @@ from openpilot.selfdrive.modeld.helpers import model_nav_heading_half_window, mo
 from openpilot.selfdrive.modeld.modeld import gate_nav_inputs, wide_calib_from_model
 from openpilot.selfdrive.navigation import model_map
 from openpilot.selfdrive.navigation.helpers import GPS_DELAY, CarCourse, DrivenDistance
-from openpilot.selfdrive.navigation.map_view import MANEUVER_COLOR, ROUTE_COLOR, UNUSED_ROUTE_COLOR, _mark_end, map_view, road_colors
+from openpilot.selfdrive.navigation.map_view import map_view, road_colors
 from openpilot.selfdrive.navigation.mapsd import MODEL_MAP_PERIOD, PREFETCH_DISTANCE, RELOCATE_SECONDS, ROUTE_TIMEOUT, MapsD, split_route
 from openpilot.selfdrive.navigation.navd import (
   MANEUVER_TRANSITION_THRESHOLD, MAX_ROUTE_POINTS, RECOMPUTE_HOLD, REROUTE_TIME_MIN, RESUME_TIME, ROUTE_RESEND_PERIOD, START_RESEND_PERIOD,
@@ -35,7 +35,7 @@ from openpilot.selfdrive.navigation.navd import (
 )
 from openpilot.selfdrive.navigation.pmtiles import PMTiles, decode_directory, tile_id
 from openpilot.selfdrive.navigation.renderer import (
-  EGO, MAJOR, MEDIUM, MINOR, SIZE, STREET, TRACK, MapRenderer, draw_segments, mercator, project, stroke_widths,
+  MAJOR, MEDIUM, MINOR, SIZE, STREET, TRACK, MapRenderer, draw_segments, mercator, project, stroke_widths,
 )
 from openpilot.selfdrive.navigation.route import HEADING_HALF_WINDOW, METERS_PER_DEGREE, RouteTracker
 from openpilot.selfdrive.navigation.tiles import RemoteTiles
@@ -206,7 +206,13 @@ class TestEndToEnd(TileServerCase, NavdCase):
         pm.send('gpsLocationExternal', gps)
         navd.update()
         sm.update(0)
-        return mapsd.update(sm)
+        update = mapsd.update(sm)
+        assert update is not None
+        data, timestamp = update
+        image, (line, _) = data[:SIZE * SIZE].reshape(SIZE, SIZE), model_map.unpack_line(data)
+        self.assertEqual(bool(len(line)), image.any())
+        np.testing.assert_allclose(line[:, 0], 128, atol=0.1)
+        return image, timestamp
 
       image, timestamp = frame()
       # The route is centered over the white road, with the ego arrow three quarters down.
@@ -961,7 +967,8 @@ class TestModelMap(unittest.TestCase):
       frames.append(self.mapsd.update(sm))
     self.assertEqual(sum(f is not None for f in frames), 1)
     frame, timestamp = next(f for f in frames if f is not None)
-    self.assertEqual(frame.shape, (model_map.FRAME_SIZE,))
+    self.assertEqual(frame.shape, (model_map.FRAME_SIZE + model_map.LINE_SIZE,))
+    self.line, self.marks = model_map.unpack_line(frame)
     self.assertEqual(bool(timestamp), frame.any())
     return (*model_map.unpack(frame.tobytes()), timestamp)
 
@@ -981,40 +988,26 @@ class TestModelMap(unittest.TestCase):
     self.assertAlmostEqual(turn[12] * 1000, 300 - 98 - 10 * (GPS_DELAY + 0.15 + 0.1), delta=2)  # where the car is, not the fix
     np.testing.assert_array_equal(arrive[9:12], [0, 0, 1])
     self.assertFalse(numbers[2 * model_map.CHANGE_LEN:].any())
-    view = map_view(model_map.pack(picture, numbers).tobytes())
-    for (y, x), color in [((170, 128), ROUTE_COLOR),
-                          ((round(row) + 10, 128), MANEUVER_COLOR), ((250, 128), road_colors(1.0)[135, :3]), ((250, 200), (0, 0, 0))]:
+    # the line for the UI, from the car to the turn to the end, is where the picture has the route
+    np.testing.assert_allclose(self.line[:2], [[128, 192], [128, row]], atol=1.5)
+    self.assertAlmostEqual(self.line[-1][1], row, delta=1.5)
+    ahead = 192 - row
+    np.testing.assert_allclose(self.marks, [[ahead - 40 / model_map.METERS_PER_PIXEL, ahead + 60 / model_map.METERS_PER_PIXEL]], atol=1.5)
+    frame = np.concatenate([model_map.pack(picture, numbers), model_map.pack_line(self.line, self.marks)]).tobytes()
+    view = map_view(frame)
+    for (y, x), color in [((250, 128), road_colors(1.0)[135, :3]), ((250, 200), (0, 0, 0))]:
       np.testing.assert_array_equal(view.image[y, x], (*color, 255))
-    self.assertLess(map_view(model_map.pack(picture, numbers).tobytes(), detail=0.0).image[250, 128, 0], view.image[250, 128, 0] / 2)
-    line, arrow = ((view.image[round(row) - 10:round(row) + 11, x] == 255).all(axis=-1).sum() for x in (145, 155))
-    self.assertGreater(arrow, 1.5 * line)  # where the marked part ends
-    unused = [map_view(model_map.pack(picture, numbers).tobytes(), used=False, driven=driven).image for driven in (0, 2, 9)]
-    ahead = [(image[150:190, 128, :3] == UNUSED_ROUTE_COLOR).all(axis=-1) for image in unused]
-    self.assertTrue(0.4 < ahead[0].mean() < 0.8)
-    np.testing.assert_array_equal(ahead[1][4:], ahead[0][2:-2])  # the dashes come closer with the road
-    np.testing.assert_array_equal(ahead[2], ahead[0])
-    self.assertFalse(any((image[..., :3] == ROUTE_COLOR).all(axis=-1).any() for image in unused))
+    self.assertLess(map_view(frame, detail=0.0).image[250, 128, 0], view.image[250, 128, 0] / 2)
     self.assertEqual([change[1:] for change in view.changes], [('turn', 1), ('arrive', 0)])
     self.assertAlmostEqual(view.changes[0][0], turn[12] * 1000, places=2)
 
-  def test_maneuver_arrow(self):
-    def end(*points):  # meters to the right and ahead
-      mark = np.array(points, dtype=float)[:, ::-1]
-      picture = np.zeros(model_map.PICTURE_SHAPE, dtype=np.uint8)
-      picture[1] = picture[2] = model_map.draw(mark, np.array([0, len(mark)]), np.array([255]))
-      for used in (True, False):
-        self.assertTrue(map_view(model_map.pack(picture, np.zeros(model_map.NUMBERS_LEN, dtype=np.float32)).tobytes(), used=used).image.any())
-      return _mark_end(picture[2], EGO)
-
-    for points, tip, way in [(((0, 20), (0, 60), (60, 60)), (60, 60), (1, 0)), (((0, 20), (0, 60), (-60, 60)), (-60, 60), (-1, 0)),
-                             (((0, 0), (0, 90)), (0, 90), (0, -1)), (((10, -5), (60, 45)), (60, 45), (2 ** -0.5, -2 ** -0.5))]:
-      found = end(*points)
-      assert found is not None
-      np.testing.assert_allclose(found[0], [EGO[0] + tip[0] / model_map.METERS_PER_PIXEL, EGO[1] - tip[1] / model_map.METERS_PER_PIXEL], atol=2.5)
-      np.testing.assert_allclose(found[1], way, atol=0.2)
-    self.assertIsNone(end((0, 5), (0, 8)))
-    empty = np.zeros(model_map.FRAME_SIZE, dtype=np.uint8).tobytes()
-    self.assertFalse(map_view(empty).image[..., :3].any())
+  def test_line(self):
+    for count in (0, 2, model_map.LINE_POINTS, 3000):  # a long one keeps its shape
+      points = np.stack([np.linspace(128, 200, count), np.linspace(192, 20, count)], -1)
+      for marks in (np.empty((0, 2)), np.array([[10.0, 40.0]]), np.array([[0.0, 4.0], [30.0, 60.0]])):
+        line, found = model_map.unpack_line(np.concatenate([np.zeros(7, dtype=np.uint8), model_map.pack_line(points, marks)]))
+        np.testing.assert_allclose(line[[0, -1]] if count else line, points[[0, -1]] if count else points, atol=1e-4)
+        np.testing.assert_allclose(found, marks)
 
   def test_navd_is_gone(self):
     self.assertTrue(self.step()[2])
@@ -1050,6 +1043,9 @@ class TestModelMap(unittest.TestCase):
     self.assertEqual((roads[100, 128], roads[250, 128], roads[:, 140].any()), (255, 255, False))
     self.assertEqual((route[turn + 10, 128], route[turn, 150], route[turn - 10, 128], route[215, 128]), (255, 255, 0, 0))
     self.assertEqual((mark[turn + 2, 128], mark[turn, 150], mark[turn, 160]), (255, 255, 0))
+    line, marks = model_map.unpack_line(frame[0])
+    np.testing.assert_allclose(line[:2], [[128, 192], [128, turn]], atol=1)
+    np.testing.assert_allclose(marks, [[192 - turn - 40 / WIDE_METERS_PER_PIXEL, 192 - turn + 200 / WIDE_METERS_PER_PIXEL]], atol=1)
 
   def test_no_map(self):
     self.assertFalse(self.step(speed=1.0)[2])  # the car did not drive yet: its course is not known
@@ -1111,7 +1107,7 @@ class TestMetadataAndNavGating(unittest.TestCase):
       new.write_bytes(field(7, b'\x00' * 64) + field(14, field(1, b'nav_mode') + field(2, model_map.NAV_MODE.encode())))
       old.write_bytes(field(7, b'\x00' * 64) + field(14, field(1, b'nav_heading_half_window') + field(2, b'20.0')))
       self.assertEqual((model_nav_mode(new), model_nav_mode(old)), (model_map.NAV_MODE, ''))
-      self.assertEqual((MapsD(model_path=new).frame_size, MapsD(model_path=old).frame_size), (model_map.FRAME_SIZE, SIZE * SIZE))
+      self.assertEqual((MapsD(model_path=new).frame_size, MapsD(model_path=old).frame_size), (model_map.FRAME_SIZE + model_map.LINE_SIZE, SIZE * SIZE + model_map.LINE_SIZE))
 
   def test_wide_camera_framing_from_model_metadata(self):
     stock = get_warp_matrix(np.zeros(3), np.eye(3), True)

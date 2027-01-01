@@ -28,6 +28,7 @@ RELOCATE_SECONDS = 10  # off the route
 
 AHEAD = 1500.0  # meters from the car to the top of the picture
 METERS_PER_PIXEL = AHEAD / (model_map.SIZE * model_map.CAR_AT)
+FRAME_SIZE = model_map.FRAME_SIZE + model_map.LINE_SIZE
 VIEW_AHEAD, VIEW_RADIUS = 600.0, 1250.0  # meters, a circle around what the screen shows
 MIN_ROAD_LEVEL = model_map.RAMP_LEVEL  # and brighter: no side streets
 
@@ -113,12 +114,15 @@ class WideMap:
       picture[0] = model_map.draw(to_car(points), starts, levels)
     ahead = to_car(model_map.piece(line, along, progress, end))
     picture[1] = model_map.draw(ahead, np.array([0, len(ahead)]), np.array([255]))
+    marks = np.empty((0, 2))
     change = next((c for c in self.changes if c[0] + model_map.PASSED > progress and c[1] != 'arrive'), None)
     if change is not None and change[0] < end:
       before, after = model_map.MARK_SPLIT
-      mark = to_car(model_map.piece(line, along, max(progress, change[0] - before), min(end, change[0] + after)))
+      marks = np.array([[max(progress, change[0] - before), min(end, change[0] + after)]])
+      mark = to_car(model_map.piece(line, along, *marks[0]))
       picture[2] = model_map.draw(mark, np.array([0, len(mark)]), np.array([255]))
-    return model_map.pack(picture, np.zeros(model_map.NUMBERS_LEN, dtype=np.float32))
+    return np.concatenate([model_map.pack(picture, np.zeros(model_map.NUMBERS_LEN, dtype=np.float32)),
+                           model_map.pack_line(model_map.to_picture(ahead), (marks - progress) / METERS_PER_PIXEL)])
 
   def update(self, sm) -> tuple[np.ndarray, int] | None:
     """A frame as mapsd's, at another scale, and its timestamp. None when there is nothing to show."""
@@ -174,7 +178,7 @@ def main():
   wide_map = WideMap()
   server = VisionIpcServer('widemapd')
   server.create_buffers_with_sizes(VisionStreamType.VISION_STREAM_MAP, 4, model_map.SIZE, model_map.SIZE,
-                                   model_map.FRAME_SIZE, model_map.SIZE, model_map.FRAME_SIZE)
+                                   FRAME_SIZE, model_map.SIZE, FRAME_SIZE)
   server.start_listener()
   try:
     while True:

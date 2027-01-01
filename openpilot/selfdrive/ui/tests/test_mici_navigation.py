@@ -116,34 +116,44 @@ class TestMiciNavigation(OpenpilotTestCase):
       self.assertGreater(row, navigation.MAP_TOP + 18)
 
   def test_route_used(self):
-    from openpilot.selfdrive.navigation import model_map
-    from openpilot.selfdrive.navigation.map_view import ROUTE_COLOR
     from openpilot.selfdrive.ui.mici.onroad import navigation
     panel, _, _ = self._panel(navigation)
-    picture = np.zeros(model_map.PICTURE_SHAPE, dtype=np.uint8)
-    picture[1, 100:190, 127:130] = 255
-    frame = SimpleNamespace(data=model_map.pack(picture, np.zeros(model_map.NUMBERS_LEN, dtype=np.float32)))
     now = [0.0]
 
-    def step(seconds: float, used: bool, frames: bool = True) -> tuple[bool, float]:
-      """Whether the route on the map is the one the model gets, and how much the arrow looks like that"""
-      navigation.ui_state.sm['modelV2'].navEnabled = used
-      with patch.object(navigation.rl, 'get_time', lambda: now[0]), patch.object(panel, '_wide_map', navigation.MapSource('wide', 9, 7.8)):
-        panel._map._client = MagicMock(timestamp_sof=1)
-        panel._map._client.recv.side_effect = lambda timeout_ms: frame if frames else None
+    def used(seconds: float, enabled: bool) -> float:
+      navigation.ui_state.sm['modelV2'].navEnabled = enabled
+      with patch.object(navigation.rl, 'get_time', lambda: now[0]):
         for _ in range(round(seconds * navigation.gui_app.target_fps)):
           now[0] += 1 / navigation.gui_app.target_fps
           panel._update_state()
-      assert panel._map.view is not None
-      return bool((panel._map.view.image[..., :3] == ROUTE_COLOR).all(axis=-1).any()), panel._route_used.x
+      return panel._route_used.x
 
-    self.assertEqual(step(0.5, False), (False, 0))
-    color, arrow = step(0.5, True)
-    self.assertTrue(color and arrow > 0.95)
-    self.assertTrue(step(0.8, False)[0])  # a short gap
-    self.assertTrue(step(0.1, True)[0])
-    color, arrow = step(1.6, False, frames=False)  # the color changes without a new map too
-    self.assertTrue(not color and arrow < 0.05)
+    self.assertEqual(used(0.5, False), 0)
+    self.assertGreater(used(0.5, True), 0.95)
+    self.assertGreater(used(0.8, False), 0.95)  # a short gap
+    self.assertGreater(used(0.1, True), 0.95)
+    self.assertLess(used(1.6, False), 0.05)
+
+  def test_route_line(self):
+    from openpilot.selfdrive.ui.mici.onroad import route_line
+    for points, way in [(((60, 200), (60, 100), (160, 100)), (1, 0)), (((60, 200), (60, 100), (-40, 100)), (-1, 0)), (((60, 200), (60, 20)), (0, -1)),
+                        (((60, 200), (60, 100), (80, 100), (80, 20)), (0, -1)), (((60, 200), (60, 100), (62, 200)), (0, 1))]:
+      line, route = route_line.smooth(np.array(points, dtype=float), 9)
+      np.testing.assert_allclose(route[[0, -1]], [points[0], points[-1]], atol=1)
+      turns = np.diff(np.unwrap(np.arctan2(*np.diff(line, axis=0).T)))
+      self.assertTrue(abs(turns).max() < 0.5 or way == (0, 1))  # no hard corner, but where it goes back
+      tip_at = route_line.along(line, 60, 135)
+      tip, base = tip_at[-1], tip_at[-11]
+      np.testing.assert_allclose((tip - base) / np.hypot(*(tip - base)), way, atol=0.2)
+      self.assertTrue(np.isfinite(route_line.arrow(tip_at, 0.0, 0.5)).all())
+    self.assertEqual([len(part) for part in route_line.smooth(np.zeros((2, 2)), 9)], [0, 0])
+    for left in np.arange(0, 100, 0.7):  # all the way to the turn, and with the end of the route soon after it
+      line, _ = route_line.smooth(np.array([(60, 100 + left), (60, 100), (86, 101)], dtype=float), 9)
+      self.assertGreater(len(route_line.along(line, max(left - 20, 0), left + 35)), route_line.SHORTEST_ARROW)
+
+    line = np.stack([np.arange(0, 91, 1.5), np.zeros(61)], -1)
+    starts = [[dash[0][0] for dash in route_line.dashes(line, start, 5, 10)] for start in (0, 2)]
+    np.testing.assert_allclose(starts[0][1:9], np.array(starts[1][1:9]) + 2)  # they come closer with the road
 
   def test_arrival(self):
     from openpilot.selfdrive.ui.mici.onroad import navigation

@@ -19,7 +19,7 @@ from openpilot.selfdrive.modeld.helpers import model_nav_heading_half_window, mo
 from openpilot.selfdrive.navigation import model_map
 from openpilot.selfdrive.navigation.helpers import CarCourse, DrivenDistance, latest_gps_source
 from openpilot.selfdrive.navigation.pmtiles import PMTiles
-from openpilot.selfdrive.navigation.renderer import SIZE, VIEW_RADIUS, MapRenderer
+from openpilot.selfdrive.navigation.renderer import SIZE, VIEW_RADIUS, MapRenderer, mercator, project
 from openpilot.selfdrive.navigation.route import HEADING_HALF_WINDOW, RouteTracker, cumulative_distance, global_position, local_meters
 from openpilot.selfdrive.navigation.tiles import RemoteTiles
 
@@ -69,7 +69,7 @@ class MapsD:
   def __init__(self, heading_half_window: float | None = None, model_path: Path | None = None, nav_mode: str | None = None):
     self.nav_mode = model_nav_mode(model_path) if nav_mode is None else nav_mode
     self.model_map = self.nav_mode == model_map.NAV_MODE
-    self.frame_size = model_map.FRAME_SIZE if self.model_map else SIZE * SIZE
+    self.frame_size = (model_map.FRAME_SIZE if self.model_map else SIZE * SIZE) + model_map.LINE_SIZE
     self.period = MODEL_MAP_PERIOD if self.model_map else 1
     self.updates = 0
     self.course = CarCourse()
@@ -141,8 +141,8 @@ class MapsD:
     along = model_map.path_distance(line)
     start, end = distance[window][[0, -1]]
     changes = [(float(np.interp(m, distance[window], along)), group, side) for m, group, side in self.changes if start <= m <= end]
-    picture, numbers = model_map.model_map(np.zeros(2), self.course.degrees, roads, line, float(np.interp(s, distance[window], along)), changes)
-    return model_map.pack(picture, numbers) if picture[0].any() and picture[1].any() else None
+    picture, numbers, line = model_map.model_map(np.zeros(2), self.course.degrees, roads, line, float(np.interp(s, distance[window], along)), changes)
+    return np.concatenate([model_map.pack(picture, numbers), line]) if picture[0].any() and picture[1].any() else None
 
   def update(self, sm) -> tuple[np.ndarray, int] | None:
     """The map frame for the latest messages: black with a zero timestamp without a usable map, never stale. None when it is not time for one."""
@@ -198,7 +198,10 @@ class MapsD:
           image, valid = self.renderer.render(*pose, self.route)
           self.check_route(off_route)
           if valid and not off_route:
-            return image, sm.logMonoTime[source]
+            distance = self.tracker.distance
+            window = slice(max(int(np.searchsorted(distance, progress)) - 1, 0), int(np.searchsorted(distance, progress + 2 * SIZE)) + 1)
+            line = model_map.pack_line(project(mercator(self.route[window]), *pose), np.empty((0, 2)))
+            return np.concatenate([image.ravel(), line]), sm.logMonoTime[source]
     except Exception:  # a failed fetch, or a corrupt cached tile
       cloudlog.exception('mapsd.render_failed')
       self.close()  # a changed archive needs a fresh reader

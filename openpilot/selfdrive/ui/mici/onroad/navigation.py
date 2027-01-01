@@ -1,7 +1,8 @@
 import math
 import re
+from collections.abc import Callable
 from datetime import UTC, datetime, timedelta
-from functools import lru_cache
+from functools import lru_cache, partial
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 import numpy as np
@@ -20,6 +21,7 @@ from openpilot.selfdrive.navigation.map_view import MapView, map_view
 from openpilot.selfdrive.navigation.renderer import EGO, SIZE
 from openpilot.selfdrive.navigation.widemapd import METERS_PER_PIXEL as WIDE_METERS_PER_PIXEL
 from openpilot.selfdrive.ui.mici.onroad.maneuver_icon import STRAIGHT, Maneuver, get_maneuver, lane_extent, lane_texture, maneuver_texture
+from openpilot.selfdrive.ui.mici.onroad import route_line
 from openpilot.selfdrive.ui.mici.onroad.status import lerp_color
 from openpilot.selfdrive.ui.onroad.cameraview import CONNECTION_RETRY_INTERVAL
 from openpilot.selfdrive.ui.ui_state import ui_state
@@ -68,6 +70,12 @@ MAX_STOPS = 5
 ARRIVAL_HOLD = 45  # seconds the arrival can move before its minute does
 
 STATUS_MAP_ALPHA = 0.3  # of the map under a status
+ROUTE_COLOR = (64, 148, 255)
+UNUSED_ROUTE_COLOR = (176, 180, 188)  # the model doesn't get this one. it's dashed too
+MANEUVER_COLOR = (255, 255, 255)  # of the arrow through the next maneuver
+DASH, DASH_PERIOD = 5.5, 9.0  # pixels of the map
+ARROW_PAST = 9  # pixels past the maneuver, for the head to be clear of the corner
+ROUTE_MARGIN = 20  # pixels around the panel where it is still drawn
 USED_HOLD = 1.0  # seconds, a shorter gap in the route the model gets doesn't show
 
 # a lane's directions, and the one to follow: '' for any, None if it's not one to be in
@@ -206,23 +214,22 @@ class MapSource:
     self._meters_per_pixel = meters_per_pixel
     self.view: MapView | None = None
     self.time = -math.inf  # of its frame
+    self.driven = 0.0  # pixels of it
     self._data = b''
-    self._used = False
 
   @property
   def ready(self) -> bool:
     return self.view is not None and 0 <= rl.get_time() - self.time < self._stale_seconds
 
-  def update(self, detail: float, used: bool, driven: float) -> bool:
-    """Whether there is a new map, or the one there is looks different now."""
-    if self._receive():
-      self.time = rl.get_time()
-    elif used == self._used or not self.ready:
+  def update(self, detail: float, driven: float) -> bool:
+    """Whether there is a new map. driven: meters"""
+    if not self._receive():
       return False
-    self._used = used
-    self.view = map_view(self._data, detail, used, driven / (self._meters_per_pixel or model_map.METERS_PER_PIXEL))
+    self.time = rl.get_time()
+    self.view = map_view(self._data, detail)
     if self._meters_per_pixel is not None:
       self.view.meters_per_pixel = self._meters_per_pixel
+    self.driven = driven / self.view.meters_per_pixel
     return True
 
   def _receive(self) -> bool:
@@ -297,7 +304,7 @@ class NavigationPanel(Widget):
     used = 0 <= rl.get_time() - self._route_used_time < USED_HOLD
     self._route_used.update(used)
     self._driven += max(ui_state.sm['carState'].vEgo, 0.0) / gui_app.target_fps
-    if self._map.update(self._attention.x, used, self._driven) | self._wide_map.update(1.0, used, self._driven):
+    if self._map.update(self._attention.x, self._driven) | self._wide_map.update(1.0, self._driven):
       self._drawn_at = max(self._drawn_at, rl.get_time() - MAP_PERIOD + 1 / gui_app.target_fps)  # drawn in the next frame, to spread the work
     if ui_state.nav_destination != self._destination:
       self._destination = ui_state.nav_destination
@@ -397,13 +404,16 @@ class NavigationPanel(Widget):
     self._canvas[:] = (0, 0, 0, 255)
 
     rl.cpu.target(self._canvas, width, height, 4 * width)
+    wide_zoom = zoom * WIDE_METERS_PER_PIXEL / self._meters_per_pixel
     alpha = 1.0  # from the wide map to the model's, as that gets to cover the panel
     if self._wide_map.ready:
       alpha = float(np.interp(zoom, [0.65, 0.98], [0, 1])) * self._map.ready
       if alpha < 1:
-        self._draw_view(self._wide_map, car, zoom * WIDE_METERS_PER_PIXEL / self._meters_per_pixel, light, 1.0)
+        self._draw_view(self._wide_map, car, wide_zoom, light, 1.0)
     if alpha > 0:
       self._draw_view(self._map, car, zoom, light, alpha)
+
+    self._draw_route(self._map if alpha > 0.5 else self._wide_map, width, height, car, zoom if alpha > 0.5 else wide_zoom, light)
 
     panel = rl.Rectangle(0, 0, width, height)
     rl.cpu.blit(self._shade, width, height, width, True, panel, panel, rl.Vector2(0, 0), 0.0, rl.BLACK, False)
@@ -411,18 +421,52 @@ class NavigationPanel(Widget):
                 rl.Rectangle(car[0] - CAR_SIZE / 2, car[1] - CAR_SIZE / 2, CAR_SIZE, CAR_SIZE), rl.Vector2(0, 0), 0.0, rl.WHITE, False)
 
   @staticmethod
-  def _draw_view(source: MapSource, car: tuple[float, float], zoom: float, light: float, alpha: float):
-    """A map around the car, to the canvas. There are a few maps a second: in between, the car drives on over the last one."""
-    if (view := source.view) is None:
-      return
+  def _moved(source: MapSource, view: MapView) -> tuple[float, float]:
+    """There are a few maps a second: in between, the car drives on over the last one. How far, in its pixels, and degrees to the left."""
     v_ego = max(ui_state.sm['carState'].vEgo, 0.0)
     since = min(max(rl.get_time() - source.time, 0.0), MAX_COAST)
-    driven = v_ego * since / view.meters_per_pixel
-    turned = math.degrees(ui_state.sm['controlsState'].curvature * v_ego * since)  # to the left
+    turned = math.degrees(ui_state.sm['controlsState'].curvature * v_ego * since)
+    return v_ego * since / view.meters_per_pixel, turned if abs(turned) > MIN_TURN else 0.0
+
+  def _draw_view(self, source: MapSource, car: tuple[float, float], zoom: float, light: float, alpha: float):
+    """The roads around the car, to the canvas."""
+    if (view := source.view) is None:
+      return
+    driven, turned = self._moved(source, view)
     level = round(255 * light)
     rl.cpu.blit(view.image, SIZE, SIZE, 4 * SIZE, False, rl.Rectangle(0, 0, SIZE, SIZE), rl.Rectangle(*car, SIZE * zoom, SIZE * zoom),
-                rl.Vector2(EGO[0] * zoom, (EGO[1] - driven) * zoom), turned if abs(turned) > MIN_TURN else 0.0,
-                rl.Color(level, level, level, round(255 * alpha)), True)
+                rl.Vector2(EGO[0] * zoom, (EGO[1] - driven) * zoom), turned, rl.Color(level, level, level, round(255 * alpha)), True)
+
+  def _draw_route(self, source: MapSource, width: int, height: int, car: tuple[float, float], zoom: float, light: float):
+    """The route on the roads, with an arrow through a maneuver. Drawn for the screen, as the map has too few pixels for it."""
+    if (view := source.view) is None or not len(view.line):
+      return
+    driven, turned = self._moved(source, view)
+    cos, sin = math.cos(math.radians(turned)), math.sin(math.radians(turned))
+    points = (view.line - EGO + (0, driven)) * zoom @ np.array([[cos, sin], [-sin, cos]]) + car
+    line, route = route_line.smooth(points, ARROW_PAST)
+    seen = np.flatnonzero(((route > -ROUTE_MARGIN) & (route < (width + ROUTE_MARGIN, height + ROUTE_MARGIN))).all(axis=1))
+    if not len(seen):
+      return
+
+    def fill(shape: Callable[[float], np.ndarray], color: tuple[int, int, int]):
+      route_line.fill(shape(-0.5), shape(0.5), (round(color[0] * light), round(color[1] * light), round(color[2] * light)))
+
+    ahead = route[:seen[-1] + 1]
+    if len(ahead) > 1:
+      fill(partial(route_line.stroke, ahead, route_line.ROUTE_WIDTH + 2 * route_line.EDGE), (0, 0, 0))  # apart from the roads along it
+      used = self._route_used.x > 0.5
+      for part in [ahead] if used else route_line.dashes(ahead, source.driven * zoom, DASH * zoom, DASH_PERIOD * zoom):
+        fill(partial(route_line.stroke, part, route_line.ROUTE_WIDTH), ROUTE_COLOR if used else UNUSED_ROUTE_COLOR)
+
+    marks = view.marks
+    if len(marks) > 1 and marks[1][0] <= marks[0][1]:  # two maneuvers right after each other are one
+      marks = np.array([[marks[0][0], marks[1][1]]])
+    for start, end in marks * zoom:
+      way = route_line.along(line, start, end + ARROW_PAST)
+      if len(way) > route_line.SHORTEST_ARROW:
+        fill(partial(route_line.arrow, way, route_line.EDGE), (0, 0, 0))
+        fill(partial(route_line.arrow, way, 0.0), MANEUVER_COLOR)
 
   @property
   def _accent(self) -> rl.Color:

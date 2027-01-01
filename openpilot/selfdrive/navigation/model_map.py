@@ -29,6 +29,9 @@ CHANGE_LEN = len(GROUPS) + 7
 NUMBERS_LEN = 45  # two road changes, then speed limits and the way back to the route, which training left at zero
 PICTURE_SHAPE = (3, SIZE, SIZE)
 FRAME_SIZE = 3 * SIZE * SIZE + 4 * NUMBERS_LEN
+# The UI draws the route itself, sharper than it is in the picture. For that, its line follows each frame. Models don't read it.
+LINE_POINTS, LINE_MARKS = 512, 2
+LINE_SIZE = 4 * (1 + 2 * LINE_MARKS + 2 * LINE_POINTS)
 
 MARK_TURN = (40.0, 60.0)  # meters marked before and after a turn
 MARK_SPLIT = (40.0, 200.0)  # and an exit, a fork, a ramp or a merge
@@ -173,8 +176,9 @@ def draw(points: np.ndarray, starts: np.ndarray, levels: np.ndarray) -> np.ndarr
   return (wide.reshape(SIZE, SCALE, SIZE, SCALE).sum((1, 3), dtype=np.uint16) // SCALE**2).astype(np.uint8)
 
 
-def model_map(car: np.ndarray, course: float, roads: Roads, line: np.ndarray, s: float, changes: list[RoadChange]) -> tuple[np.ndarray, np.ndarray]:
-  """(picture, numbers) for the car at an east/north position, s meters along the route's line in the same frame."""
+def model_map(car: np.ndarray, course: float, roads: Roads, line: np.ndarray, s: float,
+              changes: list[RoadChange]) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+  """(picture, numbers, line) for the car at an east/north position, s meters along the route's line in the same frame."""
   up = np.array([np.sin(np.radians(course)), np.cos(np.radians(course))])
   picture, numbers = np.zeros(PICTURE_SHAPE, dtype=np.uint8), np.zeros(NUMBERS_LEN, dtype=np.float32)
   points, starts, levels = roads
@@ -202,11 +206,37 @@ def model_map(car: np.ndarray, course: float, roads: Roads, line: np.ndarray, s:
   for start, group, _ in changes[max(passed - 1, 0):passed + 1]:  # what is left of the last change, and the next one
     if group != 'arrive':
       before, after = MARK_TURN if group in ('turn', 'uturn') else MARK_SPLIT
-      marks.append(to_car(piece(line, distance, max(s, start - before), min(distance[-1], start + after)), car, up))
-  marks = [m for m in marks if len(m)]
+      mark = (max(s, start - before), min(distance[-1], start + after))
+      if mark[1] > mark[0]:
+        marks.append(mark)
   if marks:
-    picture[2] = draw(np.concatenate(marks), np.r_[0, np.cumsum([len(m) for m in marks])], np.full(len(marks), 255))
-  return picture, numbers
+    pieces = [to_car(piece(line, distance, *mark), car, up) for mark in marks]
+    picture[2] = draw(np.concatenate(pieces), np.r_[0, np.cumsum([len(p) for p in pieces])], np.full(len(pieces), 255))
+  return picture, numbers, pack_line(to_picture(ahead), (np.array(marks).reshape(-1, 2) - s) / METERS_PER_PIXEL)
+
+
+def to_picture(points: np.ndarray) -> np.ndarray:
+  """Meters ahead of the car and to its right to pixels, x and y."""
+  return np.stack([SIZE / 2 + points[:, 1] / METERS_PER_PIXEL, SIZE * CAR_AT - points[:, 0] / METERS_PER_PIXEL], -1)
+
+
+def pack_line(points: np.ndarray, marks: np.ndarray) -> np.ndarray:
+  """The route ahead, in pixels of the picture, and the start and the end of its marked parts, in pixels along it."""
+  if len(points) > LINE_POINTS:
+    distance = path_distance(points)
+    points = points_at(points, distance, np.linspace(0, distance[-1], LINE_POINTS))
+  out = np.zeros(LINE_SIZE // 4, dtype=np.float32)
+  out[0] = len(points)
+  out[1:1 + 2 * len(marks)] = np.ravel(marks)
+  out[1 + 2 * LINE_MARKS:][:2 * len(points)] = points.ravel()
+  return out.view(np.uint8)
+
+
+def unpack_line(data) -> tuple[np.ndarray, np.ndarray]:
+  """(points, marks) of the line that ends a frame."""
+  line = np.frombuffer(data, dtype=np.uint8)[-LINE_SIZE:].copy().view(np.float32).astype(np.float64)
+  marks, points = line[1:1 + 2 * LINE_MARKS].reshape(-1, 2), line[1 + 2 * LINE_MARKS:].reshape(-1, 2)
+  return points[:int(line[0])], marks[marks[:, 1] > marks[:, 0]]
 
 
 def pack(picture: np.ndarray, numbers: np.ndarray) -> np.ndarray:
