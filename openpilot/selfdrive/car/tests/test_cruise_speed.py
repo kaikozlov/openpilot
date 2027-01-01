@@ -375,6 +375,24 @@ class TestSpeedLimit(OpenpilotTestCase):
         self.drive(2, 60, route=60)
         assert self.set_speed == 60
 
+  def test_map_ahead_of_higher_signs(self):
+    self.start_on_highway(35, 35)
+    self.drive(3, 35, v_ego=40, route=65)
+    assert (self.set_speed, self.offer) == (35, 0)  # the car still says 35
+    for limit in (45, 55):
+      self.drive(0.5, limit, route=65)
+      assert self.set_speed < limit  # it has to stay a moment
+      self.drive(1, limit, route=65)
+      assert (self.set_speed, self.offer, round(self.sign)) == (limit, 0, limit)
+      self.drive(self.agree_time + 1.5, limit, route=65)
+      assert (self.set_speed, self.offer) == (limit, 0)  # and the 65 isn't offered
+    self.drive(3, 40, route=65)  # a lower one still waits
+    assert self.set_speed == 55
+
+    self.start_on_highway(35, 35)
+    self.drive(3, 65, v_ego=40, route=45)  # the other way around
+    assert (self.set_speed, self.offer) == (45, 0)
+
   def test_speeding_up_for_a_higher_limit(self):
     up = ButtonType.accelCruise
     hold = CRUISE_LONG_PRESS * DT_CTRL + 0.1

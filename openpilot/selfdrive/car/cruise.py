@@ -74,7 +74,8 @@ class SpeedLimitCruise:
   """The set speed for the posted limit, from the signs the car reads and the map along the route.
 
   A camera reads signs of other roads, like the one on an exit, and a map can be out of date. While they differ, the limit from
-  before holds and the other one is offered. With only one of them that one counts, as on ramps, which often have no limit on the map.
+  before holds, or the lower one if both are above it, and the other one is offered. With only one
+  of them that one counts, as on ramps, which often have no limit on the map.
   """
   def __init__(self):
     self.reset()
@@ -118,6 +119,10 @@ class SpeedLimitCruise:
     if car_target and route_target and car_target != route_target:
       if self.disputed not in self._sources:
         self.disputed = 0.
+      # both say the road got faster, so the lower one is safe to use before they agree
+      if 0 < self.target < min(car_target, route_target):
+        self.target = min(car_target, route_target)
+        self.disputed = self._asked = max(car_target, route_target)  # not offered, the map often has it too early
       # one that is gone for a moment may come back the same as the other, or stay gone
       if self._car.latest and self._route.latest:
         self._differ_distance += v_ego * DT_CTRL
