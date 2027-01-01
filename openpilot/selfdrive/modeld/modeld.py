@@ -1,16 +1,16 @@
 #!/usr/bin/env python3
 from collections.abc import Callable, Mapping
-from typing import TYPE_CHECKING, cast
+from typing import TYPE_CHECKING, Any, cast
 import base64
 import ctypes
 import gc
-from functools import cached_property
+from functools import cached_property, partial
 import os
 os.environ['GMMU'] = '0' # for chestnut fast loading, noop for qcom
 os.environ.setdefault('AM_POWER_LIMIT', '100')
 from tinygrad.device import Buffer, Device
 from tinygrad.dtype import DType, dtypes
-from tinygrad.engine.realize import run_linear
+from tinygrad.engine import realize
 from tinygrad.tensor import Tensor
 from tinygrad.helpers import round_up
 from tinygrad.uop.ops import UOp
@@ -190,9 +190,50 @@ def compile_copy(tensor: Tensor) -> Callable[[], Tensor]:
   linked = Tensor.link(Tensor.compile(fn), externs)
 
   def copy():
-    run_linear(linked, input_uops=externs, jit=True)
+    realize.run_linear(linked, input_uops=externs, jit=True)
     return tensor
   return copy
+
+
+def keep_launches(jit: Any) -> Callable[..., Any]:
+  """`jit`, but on buffers that it has run on before it goes straight to handing the kernels to the GPU.
+
+  tinygrad works out on every call which buffer goes where, 3 ms for the driving model. The same few sets of buffers come back all the time,
+  so what it ends up calling is kept for each of them, with the addresses in it. The keys keep the buffers from being freed.
+  """
+  kept: dict[tuple, tuple[list[Callable[[], Any]], Any]] = {}
+
+  def run(**kwargs):
+    tensors = [x for v in kwargs.values() for x in (v.values() if isinstance(v, dict) else (v,))]
+    key = (tuple(kwargs), *(t.uop for t in tensors))
+    if key in kept:
+      launches, ret = kept[key]
+      for launch in launches:
+        launch()
+      return ret
+
+    launches, get_runtime = [], realize.get_runtime
+
+    def recording_runtime(*args, **kw):
+      realize.get_runtime = get_runtime  # it calls itself
+      runtime = get_runtime(*args, **kw)
+      realize.get_runtime = recording_runtime
+
+      def launch(*a, **k):
+        launches.append(partial(runtime, *a, **k))
+        return runtime(*a, **k)
+      return launch
+
+    realize.get_runtime = recording_runtime
+    try:
+      ret = jit(**kwargs)
+    finally:
+      realize.get_runtime = get_runtime
+    # only if that is all it does: no copies between devices, and none of inputs that it writes to
+    if len(launches) == len(jit._linked.src) and all(call.without_after.arg.hcq is not None for call in jit._linked.src):
+      kept[key] = launches, ret
+    return ret
+  return run
 
 
 class ModelState:
@@ -227,8 +268,8 @@ class ModelState:
     self._blob_cache: dict[int, Tensor] = {}
     self._fallback_frames: list[Tensor] | None = None
     self.pack_inputs()
-    self.run_warp = warp_artifact['run']
-    self.run_model = jits['run']
+    self.run_warp = keep_launches(warp_artifact['run'])
+    self.run_model = keep_launches(jits['run'])
     self.outputs = {name: Tensor(np.zeros(shape, dtype=dtype), device=device).realize() for name, (shape, dtype, device) in jits['output_specs'].items()}
     self.copy_outputs = compile_copy(self.outputs['outputs'].to('CPU'))
     self.parser = Parser()
