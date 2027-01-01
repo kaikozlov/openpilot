@@ -19,6 +19,7 @@ IMPERIAL_INCREMENT = round(CV.MPH_TO_KPH, 1)  # round here to avoid rounding err
 LIMIT_MAX_CHANGE = 34  # kph, 20 mph and the rounding of a set speed. a limit further away waits for the driver
 LIMIT_STEADY_TIME = 1.0  # seconds a limit has to stay, signs come and go for a moment
 LIMIT_FORGET_TIME = 5.0  # seconds without a limit before the same one is a new one
+LIMIT_AGREE_DISTANCE = 150.0  # m the car and the route have to differ for, one has a change before the other
 LIMIT_OFFER_TIME = 10.0  # seconds the driver has to take a limit
 LIMIT_DRIVER_TIME = 5.0  # seconds after the driver sets a speed near the next limit, seeing the sign first, that it holds
 LIMIT_DRIVER_CHANGE = 8  # kph, 5 mph
@@ -48,35 +49,82 @@ def get_speed_limit_target(speed_limit: float, offset_kph: int, is_metric: bool)
   return float(np.clip(round(target, 1), V_CRUISE_MIN, V_CRUISE_MAX))
 
 
+class SpeedLimitSource:
+  """A limit once it has stayed for a moment"""
+  def __init__(self):
+    self.limit = 0.  # m/s, 0 without a limit
+    self.target = 0.  # kph, the set speed for it
+    self.latest = 0.
+    self._latest_frames = 0
+
+  def update(self, limit: float, target: float) -> None:
+    self._latest_frames = self._latest_frames + 1 if target == self.latest else 1
+    self.latest = target
+    if self._latest_frames * DT_CTRL >= (LIMIT_STEADY_TIME if target else LIMIT_FORGET_TIME):
+      self.limit, self.target = limit, target
+
+
 class SpeedLimitCruise:
-  """The set speed for the posted limit"""
+  """The set speed for the posted limit, from the signs the car reads and the map along the route.
+
+  A camera reads signs of other roads, like the one on an exit, and a map can be out of date. While they differ, the limit from
+  before holds and the other one is offered. With only one of them that one counts, as on ramps, which often have no limit on the map.
+  """
   def __init__(self):
     self.reset()
 
   def reset(self):
     self.target = 0.  # kph, 0 without a limit
-    self.offer = 0.  # kph, a target too far from the set speed, for the driver to take
+    self.disputed = 0.  # kph, the target that only one of the car and the route has
+    self.offer = 0.  # kph, a target for the driver to take: one too far from the set speed, or the disputed one
+    self._car = SpeedLimitSource()
+    self._route = SpeedLimitSource()
+    self._sources = (0., 0.)
+    self._differ_distance = 0.  # m
+    self._asked = 0.  # the last disputed one offered
     self._used = 0.  # the last target set or offered
-    self._latest = 0.
-    self._latest_frames = 0
     self._offer_frames = 0
 
   @property
   def is_new(self) -> bool:
     return self.target != self._used
 
-  def update(self, target: float) -> None:
-    self._latest_frames = self._latest_frames + 1 if target == self._latest else 1
-    self._latest = target
-    if self._latest_frames * DT_CTRL >= (LIMIT_STEADY_TIME if target else LIMIT_FORGET_TIME):
-      self.target = target
-    if not self.target:
-      self.withdraw()
-      self._used = 0.
+  @property
+  def sign(self) -> float:
+    """The limit to show in m/s: the offered one, or the one in use"""
+    shown = self.offer or self.target or self.disputed
+    return next((s.limit for s in (self._car, self._route) if s.target == shown), self._car.limit or self._route.limit)
+
+  def update(self, car_limit: float, route_limit: float, v_ego: float, offset_kph: int, is_metric: bool) -> None:
+    for source, limit in ((self._car, car_limit), (self._route, route_limit)):
+      source.update(limit, get_speed_limit_target(limit, offset_kph, is_metric))
+    self._update_target(self._car.target, self._route.target, v_ego)
 
     self._offer_frames += 1
-    if self._offer_frames * DT_CTRL >= LIMIT_OFFER_TIME:
+    if self.offer not in (self.target, self.disputed) or self._offer_frames * DT_CTRL >= LIMIT_OFFER_TIME:
       self.withdraw()
+
+  def _update_target(self, car_target: float, route_target: float, v_ego: float) -> None:
+    if (car_target, route_target) != self._sources:
+      self._sources = (car_target, route_target)
+      self._differ_distance = 0.
+
+    if car_target and route_target and car_target != route_target:
+      if self.disputed not in self._sources:
+        self.disputed = 0.
+      # one that is gone for a moment may come back the same as the other, or stay gone
+      if self._car.latest and self._route.latest:
+        self._differ_distance += v_ego * DT_CTRL
+      if self._differ_distance >= LIMIT_AGREE_DISTANCE:
+        if self.target not in self._sources:
+          self.target = 0.
+        self.disputed = car_target if car_target != self.target else route_target
+    else:
+      self.target = car_target or route_target
+      self.disputed = self._asked = 0.
+
+    if not self.target:
+      self._used = 0.
 
   def use(self, speed: float | None) -> float | None:
     """The target if it is near a speed, otherwise it is offered. Without a speed to compare it to, the target"""
@@ -84,13 +132,35 @@ class SpeedLimitCruise:
     self._used = self.target
     if speed is None or abs(self.target - speed) <= LIMIT_MAX_CHANGE:
       return self.target
-    self.offer = self.target
-    self._offer_frames = 0
+    self._offer(self.target)
     return None
+
+  def ask(self, v_cruise: float) -> None:
+    """Offer the disputed target, once"""
+    if self.disputed != self._asked:
+      self._asked = self.disputed
+      if self.disputed not in (0., v_cruise):
+        self._offer(self.disputed)
+
+  def ask_again(self) -> None:
+    self._asked = 0.
+
+  def _offer(self, target: float) -> None:
+    self.offer = target
+    self._offer_frames = 0
 
   def take(self, direction: int, v_cruise: float, held_frames: int) -> bool:
     """Whether a button held toward the offer, and pressed after it came up, takes it"""
     return bool(self.offer) and (self.offer - v_cruise) * direction > 0 and held_frames <= self._offer_frames
+
+  def driver_set(self, v_cruise: float) -> None:
+    """A driver who sets the speed for the disputed limit goes by that one"""
+    if v_cruise == self.offer:
+      self.withdraw()
+    difference = abs(self.disputed - v_cruise)
+    if self.disputed and difference <= LIMIT_DRIVER_CHANGE and (not self.target or difference < abs(self.target - v_cruise)):
+      self.target = self._used = self.disputed
+      self.disputed = self._asked = next(target for target in self._sources if target != self.target)
 
   def withdraw(self) -> None:
     self.offer = 0.
@@ -114,12 +184,13 @@ class VCruiseHelper:
   def v_cruise_initialized(self):
     return self.v_cruise_kph != V_CRUISE_UNSET
 
-  def update_speed_limit(self, target: float | None) -> None:
-    """target from get_speed_limit_target, None to not use limits"""
-    if target is None:
+  def update_speed_limit(self, car_limit: float, route_limit: float, v_ego: float, offset_kph: int | None, is_metric: bool) -> float:
+    """The limit to show, from the car's and the route's. All in m/s, 0 without one. offset_kph is None to not drive by the limit"""
+    if offset_kph is None:
       self.speed_limit.reset()
-    else:
-      self.speed_limit.update(target)
+      return car_limit or route_limit
+    self.speed_limit.update(car_limit, route_limit, v_ego, offset_kph, is_metric)
+    return self.speed_limit.sign
 
   def update_v_cruise(self, CS, enabled, is_metric):
     self.v_cruise_kph_last = self.v_cruise_kph
@@ -128,6 +199,8 @@ class VCruiseHelper:
       if not self.CP.pcmCruise:
         # if stock cruise is completely disabled, then we can use our own set speed logic
         self._update_v_cruise_non_pcm(CS, enabled, is_metric)
+        if self.v_cruise_kph != self.v_cruise_kph_last:
+          self.speed_limit.driver_set(self.v_cruise_kph)
         self._update_v_cruise_speed_limit(enabled)
         self.v_cruise_cluster_kph = self.v_cruise_kph
         self.update_button_timers(CS, enabled)
@@ -147,13 +220,18 @@ class VCruiseHelper:
   def _update_v_cruise_speed_limit(self, enabled):
     if not enabled:
       self.speed_limit.withdraw()
+      self.speed_limit.ask_again()
       self.default_v_cruise_kph = 0.
-    elif self.enabled_last and self.speed_limit.is_new:  # initialize_v_cruise uses it when enabling
+    elif not self.enabled_last:  # initialize_v_cruise uses it when enabling
+      pass
+    elif self.speed_limit.is_new:
       target = self.speed_limit.use(self.v_cruise_kph if self.v_cruise_kph != self.default_v_cruise_kph else None)
       by_driver = self.frames_since_button * DT_CTRL < LIMIT_DRIVER_TIME and abs(self.speed_limit.target - self.v_cruise_kph) <= LIMIT_DRIVER_CHANGE
       if target is not None and not by_driver:
         self.v_cruise_kph = target
       self.default_v_cruise_kph = 0.
+    else:
+      self.speed_limit.ask(self.v_cruise_kph)
     self.enabled_last = enabled
 
   def _update_v_cruise_non_pcm(self, CS, enabled, is_metric):

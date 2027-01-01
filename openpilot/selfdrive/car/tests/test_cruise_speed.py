@@ -5,8 +5,8 @@ from openpilot.common.test import OpenpilotTestCase
 from openpilot.common.parameterized import parameterized_class
 from openpilot.cereal import log
 from openpilot.selfdrive.car.cruise import (
-  CRUISE_LONG_PRESS, IMPERIAL_INCREMENT, LIMIT_DRIVER_TIME, LIMIT_FORGET_TIME, LIMIT_OFFER_TIME, V_CRUISE_INITIAL, V_CRUISE_MAX, V_CRUISE_MIN,
-  VCruiseHelper, get_speed_limit_target,
+  CRUISE_LONG_PRESS, IMPERIAL_INCREMENT, LIMIT_AGREE_DISTANCE, LIMIT_DRIVER_TIME, LIMIT_FORGET_TIME, LIMIT_OFFER_TIME, V_CRUISE_INITIAL,
+  V_CRUISE_MAX, V_CRUISE_MIN, VCruiseHelper, get_speed_limit_target,
 )
 from opendbc.car.structs import car
 from openpilot.common.constants import CV
@@ -163,15 +163,19 @@ class TestSpeedLimit(OpenpilotTestCase):
     self.helper = VCruiseHelper(car.CarParams(pcmCruise=False))
     self.enabled = False
     self.offset = 0
+    self.v_ego = 0
     self.drive(1)
 
-  def drive(self, seconds, limit=0, v_ego=0, button=None, pressed=False):
+  def drive(self, seconds, limit=0, v_ego=None, button=None, pressed=False, route=0):
+    self.v_ego = self.v_ego if v_ego is None else v_ego
     for i in range(round(seconds / DT_CTRL)):
-      CS = car.CarState(cruiseState={"available": True}, vEgo=v_ego * CV.MPH_TO_MS)
+      CS = car.CarState(cruiseState={"available": True}, vEgo=self.v_ego * CV.MPH_TO_MS)
       if button is not None and i == 0:
         CS.buttonEvents = [ButtonEvent(type=button, pressed=pressed)]
-      self.helper.update_speed_limit(None if self.offset is None else
-                                     get_speed_limit_target(limit * CV.MPH_TO_MS, round(self.offset * CV.MPH_TO_KPH), is_metric=False))
+      offset_kph = None if self.offset is None else round(self.offset * CV.MPH_TO_KPH)
+      # navd's message has less precision
+      self.sign = self.helper.update_speed_limit(limit * CV.MPH_TO_MS, float(np.float32(route * CV.MPH_TO_MS)),
+                                                 self.v_ego * CV.MPH_TO_MS, offset_kph, is_metric=False) * CV.MS_TO_MPH
       self.helper.update_v_cruise(CS, enabled=self.enabled, is_metric=False)
 
   def engage(self, limit=0, v_ego=0, button=ButtonType.decelCruise):
@@ -183,13 +187,17 @@ class TestSpeedLimit(OpenpilotTestCase):
     self.enabled = False
     self.drive(seconds, limit)
 
-  def press(self, button, limit, seconds=0.1):
-    self.drive(seconds, limit, button=button, pressed=True)
-    self.drive(DT_CTRL, limit, button=button)
+  def press(self, button, limit, seconds=0.1, route=0):
+    self.drive(seconds, limit, button=button, pressed=True, route=route)
+    self.drive(DT_CTRL, limit, button=button, route=route)
 
   @property
   def set_speed(self):
     return round(self.helper.v_cruise_kph * CV.KPH_TO_MPH)
+
+  @property
+  def agree_time(self):
+    return LIMIT_AGREE_DISTANCE / (self.v_ego * CV.MPH_TO_MS)
 
   @property
   def offer(self):
@@ -329,6 +337,139 @@ class TestSpeedLimit(OpenpilotTestCase):
     self.drive(1.5, 70, button=up, pressed=True)  # held since before the offer
     self.drive(DT_CTRL, 70, button=up)
     assert self.set_speed < 50
+
+  def start_on_highway(self, limit=60, route=60):
+    self.disengage(0)
+    self.drive(10, limit, route=route)
+    self.engage(limit, v_ego=limit)
+    self.drive(2, limit, route=route)
+    assert (self.set_speed, self.offer) == (limit, 0)
+
+  def test_sign_of_another_road(self):
+    down, up = ButtonType.decelCruise, ButtonType.accelCruise
+    hold = CRUISE_LONG_PRESS * DT_CTRL + 0.1
+    for limit, route in ((40, 60), (60, 45), (70, 60)):  # read by the car, or only on the map
+      with self.subTest(limit=limit, route=route):
+        other = limit if limit != 60 else route
+        self.start_on_highway()
+        self.drive(self.agree_time, limit, route=route)
+        assert (self.set_speed, self.offer, round(self.sign)) == (60, 0, 60)
+        self.drive(1.5, limit, route=route)
+        assert (self.set_speed, self.offer, round(self.sign)) == (60, other, other)
+        self.drive(LIMIT_OFFER_TIME, limit, route=route)
+        assert (self.set_speed, self.offer, round(self.sign)) == (60, 0, 60)
+        self.drive(60, limit, route=route)  # asks once
+        assert (self.set_speed, self.offer) == (60, 0)
+
+        # the speed the driver picked is still there after the sign
+        for _ in range(3):
+          self.press(up, limit, route=route)
+        self.drive(30, 60, route=60)
+        assert (self.set_speed, self.offer) == (63, 0)
+        self.drive(2, 55, route=55)
+        assert self.set_speed == 55
+
+        # taking it
+        self.start_on_highway()
+        self.drive(self.agree_time + 1.5, limit, route=route)
+        self.press(down if other < 60 else up, limit, seconds=hold, route=route)
+        assert (self.set_speed, self.offer, round(self.sign)) == (other, 0, other)
+        self.drive(60, limit, route=route)  # and not asked about the one before
+        assert (self.set_speed, self.offer) == (other, 0)
+        self.drive(2, 60, route=60)
+        assert self.set_speed == 60
+
+  def test_driver_goes_by_the_disputed_limit(self):
+    self.start_on_highway()
+    self.drive(self.agree_time + 20, 50, route=60)
+    for _ in range(9):
+      self.press(ButtonType.decelCruise, 50, route=60)
+    self.drive(1, 50, route=60)
+    assert (self.set_speed, self.offer, round(self.sign)) == (51, 0, 50)
+    self.drive(2, 60, route=60)  # the end of it
+    assert self.set_speed == 60
+
+  def test_one_sees_a_change_first(self):
+    for first in ((45, 60), (60, 45)):
+      with self.subTest(first=first):
+        self.start_on_highway()
+        self.drive(self.agree_time - 1, first[0], route=first[1])
+        assert (self.set_speed, self.offer) == (60, 0)
+        self.drive(1.5, 45, route=45)
+        assert (self.set_speed, self.offer) == (45, 0)
+
+        self.start_on_highway()  # a lot earlier
+        self.drive(self.agree_time + 1.5, first[0], route=first[1])
+        assert (self.set_speed, self.offer) == (60, 45)
+        self.drive(1.5, 45, route=45)
+        assert (self.set_speed, self.offer) == (45, 0)
+
+  def test_turn_onto_another_road(self):
+    self.start_on_highway(45, 45)
+    self.drive(20, 45, v_ego=8, route=40)  # the first sign is down the road
+    assert (self.set_speed, self.offer) == (45, 0)
+    self.drive(2, 40, route=40)
+    assert (self.set_speed, self.offer) == (40, 0)
+
+  def test_map_is_wrong_for_a_moment(self):
+    self.start_on_highway()
+    self.drive(30, 40, route=60)
+    self.drive(3, 40, route=45)
+    assert (self.set_speed, self.offer) == (60, 0)  # asked before
+    self.drive(30, 40, route=60)
+    assert (self.set_speed, self.offer, round(self.sign)) == (60, 0, 60)
+
+  def test_both_change_and_differ(self):
+    self.start_on_highway()
+    self.drive(self.agree_time + 1.5, 40, route=45)
+    assert (self.set_speed, self.offer, round(self.sign)) == (60, 40, 40)
+    self.press(ButtonType.decelCruise, 40, seconds=CRUISE_LONG_PRESS * DT_CTRL + 0.1, route=45)
+    self.drive(60, 40, route=45)
+    assert (self.set_speed, self.offer) == (40, 0)
+    self.drive(1.5, 45, route=45)
+    assert self.set_speed == 45
+
+  def test_limit_gone_from_the_map(self):
+    self.start_on_highway()
+    self.drive(self.agree_time + 20, 40, route=60)
+    self.drive(LIMIT_FORGET_TIME - 1, 40)  # for a moment
+    assert (self.set_speed, self.offer, round(self.sign)) == (60, 0, 60)
+    self.drive(20, 40, route=60)
+    assert (self.set_speed, self.offer) == (60, 0)
+    self.drive(LIMIT_FORGET_TIME + 1, 40)  # on the ramp
+    assert (self.set_speed, self.offer, round(self.sign)) == (40, 0, 40)
+
+    self.start_on_highway()
+    self.drive(3, 40, route=60)  # the sign just before the ramp
+    self.drive(LIMIT_FORGET_TIME + 1, 40)
+    assert (self.set_speed, self.offer) == (40, 0)
+    self.drive(3, 35)
+    assert self.set_speed == 35
+
+  def test_only_on_the_map(self):
+    self.disengage(0)
+    self.drive(10, 0, route=60)
+    self.engage(0, v_ego=60)
+    self.drive(2, 0, route=60)
+    self.drive(2, 0, route=45)
+    assert (self.set_speed, self.offer, round(self.sign)) == (45, 0, 45)
+
+  def test_engage_while_they_differ(self):
+    self.disengage(0)
+    self.drive(10, 60, v_ego=55, route=60)
+    self.drive(20, 40, route=60)
+    self.engage(40, v_ego=55)  # the limit from before
+    assert self.set_speed == 60
+    self.drive(1, 40, route=60)
+    assert (self.set_speed, self.offer) == (60, 40)
+
+    self.disengage(0)
+    self.drive(20, 40, v_ego=50, route=60)  # never the same
+    self.engage(40, v_ego=50)
+    self.drive(1, 40, route=60)
+    assert (self.set_speed, self.offer) == (50, 40)
+    self.drive(2, 60, route=60)
+    assert (self.set_speed, self.offer) == (60, 0)
 
   def test_off(self):
     self.offset = None

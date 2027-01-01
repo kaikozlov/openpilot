@@ -19,7 +19,7 @@ from opendbc.car.fw_versions import ObdCallback
 from opendbc.car.car_helpers import get_car, interfaces
 from opendbc.car.interfaces import CarInterfaceBase, RadarInterfaceBase
 from openpilot.selfdrive.pandad import can_capnp_to_list, can_list_to_can_capnp
-from openpilot.selfdrive.car.cruise import VCruiseHelper, get_speed_limit_target
+from openpilot.selfdrive.car.cruise import VCruiseHelper
 
 REPLAY = "REPLAY" in os.environ
 
@@ -186,11 +186,9 @@ class Car:
     if can_rcv_valid and REPLAY:
       self.can_log_mono_time = messaging.log_from_bytes(can_strs[0]).logMonoTime
 
-    # the car's limit first, and the limit on the route for a car without one
-    if CS.speedLimit <= 0 and self.sm.alive['navInstruction'] and self.sm.valid['navInstruction']:
-      CS.speedLimit = self.sm['navInstruction'].speedLimit
-    offset = self.speed_limit_offset
-    self.v_cruise_helper.update_speed_limit(None if offset is None else get_speed_limit_target(CS.speedLimit, offset, self.is_metric))
+    nav_valid = self.sm.alive['navInstruction'] and self.sm.valid['navInstruction']
+    route_limit = self.sm['navInstruction'].speedLimit if nav_valid else 0.
+    CS.speedLimit = self.v_cruise_helper.update_speed_limit(CS.speedLimit, route_limit, CS.vEgo, self.speed_limit_offset, self.is_metric)
 
     self.v_cruise_helper.update_v_cruise(CS, self.sm['carControl'].enabled, self.is_metric)
     if self.sm['carControl'].enabled and not self.CC_prev.enabled:
