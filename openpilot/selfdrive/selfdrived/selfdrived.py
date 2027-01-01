@@ -477,6 +477,10 @@ class SelfdriveD:
         self.params.put('LongitudinalPersonality', self.personality)
         self.events.add(EventName.personalityChanged)
 
+    # a speed limit waits for the driver to take it
+    if CS.vCruiseSpeedLimit > 0 and CS.vCruiseSpeedLimit != self.CS_prev.vCruiseSpeedLimit:
+      self.events.add(EventName.speedLimitOffered)
+
   def data_sample(self):
     _car_state = messaging.recv_one(self.car_state_sock)
     CS = _car_state.carState if _car_state else self.CS_prev

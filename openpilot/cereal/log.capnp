@@ -126,6 +126,7 @@ struct OnroadEvent @0xc4fa6047f024e718 {
     paramsdTemporaryError @87;
     espActive @90;
     personalityChanged @91;
+    speedLimitOffered @108;
     aeb @92;
     userBookmark @95;
     userBookmarkNotPaired @104;
