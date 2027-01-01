@@ -13,6 +13,8 @@ Falls back cleanly (returns None) whenever a kernel does not strictly match all 
 from __future__ import annotations
 
 import ast
+import itertools
+import math
 import re
 import struct
 from dataclasses import dataclass
@@ -628,6 +630,8 @@ def _parse_kernel(src: str) -> _GemmSpec | None:
     return None
   if u_m == 1 and not is_splitk:
     return None
+  if u_m == 4 and u_n == 8 and not is_splitk and src[: src.rfind("}", 0, src.find("write_imagef"))].count("read_imagef(") == 33:
+    u_m, u_n = 1, 32
   n_bgroups = u_n // 4  # 1 for 1x4/4x4, 2 for 1x8/4x8/8x8
 
   # For Split-K, locate `barrier(CLK_LOCAL_MEM_FENCE);` so we separate the MAC loop nest from the local-reduce loop
@@ -2147,7 +2151,384 @@ def _reorder_ids(order: str, dims: dict[str, int], id_regs: dict[str, int], temp
   return out
 
 
-def _assemble_gemm(spec: _GemmSpec, cl_abi: bool = True, wide_b: bool = False, order: str = "") -> tuple[list[int], int, int, int]:
+def _half_coord(isam: int, coord_r: int) -> int:
+  """The same isam, with x and y in the two halves of one full register."""
+  return (isam & ~0x1FF) | (coord_r << 2)
+
+
+@dataclass
+class _LoopRegs:
+  fregs: int
+  acc: int  # first half register of the sums
+  b: list[int]  # the full register each pair of B's texels goes to: lo kk01, lo kk23, hi kk01, hi kk23
+  a: list[int]  # the full register each row's texel of A goes to
+
+
+def _loop_regs(u_m: int) -> _LoopRegs:
+  """r0 and r1.xy hold the loop's state.
+
+  The sums start at an odd half register, B's at an even one. Otherwise a mad's three sources clash when they are read, which takes half a
+  cycle more per component.
+  """
+  acc, n_a = 17, min(u_m, 4)
+  b0 = (acc + 8 * u_m + 1) // 2
+  a0 = b0 + 16
+  # the last row's goes to r1.zw
+  end = a0 + 2 * (n_a - 1)
+  return _LoopRegs((end + 3) // 4, acc, [b0 + 4 * q for q in range(4)], [*range(a0, end, 2), R(1, 2)])
+
+
+def _packed_rows(spec: _GemmSpec) -> tuple[list[int], int | None] | None:
+  """Every row's offset in A, y in the high half, and the step that needs a register when they're too far apart for an immediate."""
+  d = [dx + (dy << 16) for dx, dy in zip(spec.a_row_dx, spec.a_row_dy, strict=True)]
+  if all(-512 <= x <= 511 for x in d):
+    return d, None
+  s = d[1] - d[0]
+  return (d, s) if all(x == d[0] + i * s for i, x in enumerate(d)) else None
+
+
+def _emit_loop(asm: _A6xxAsm, spec: _GemmSpec, regs: _LoopRegs) -> None:
+  """The loop over k. r0.x, r0.y and r0.w hold the next coordinates in A and B's two halves, x in the low half and y in the high one.
+
+  Each register that a texel goes to first holds its own coordinate. A read is issued as soon as the last mad that needs its register is
+  out.
+  """
+  u_m = spec.u_m
+  rows = _packed_rows(spec)
+  assert rows is not None
+  d, stride = rows
+  b_dk, kdx = spec.b_dk_x // 2, spec.b_kk_dx
+  ptr_a, ptr_b, cnt, tmp, sreg = R(0, 0), (R(0, 1), R(0, 3)), R(0, 2), R(1, 0), R(1, 1)
+  n_a = min(u_m, 4)
+  phases = u_m // n_a
+
+  def b_load(q: int) -> tuple[int, int]:
+    dst = regs.b[q]
+    return add_s_imm(dst, ptr_b[q // 2], kdx[2 * (q % 2)] // 2), _half_coord(isam_u32(dst, 0, spec.tex_b), dst)
+
+  def a_isam(r: int) -> int:
+    dst = regs.a[r]
+    return _half_coord(isam_f16(2 * dst, 0, spec.tex_a), dst)
+
+  # one iteration's mads, in the order the sums are added up, each with the reads it needs: of B, and of A for rows 0 to 3 or 4 to 7
+  ms: list[tuple[int, tuple[str, str]]] = []
+  for ph in range(phases):
+    order = [(dr, kk) for dr in range(n_a) for kk in range(4)] if phases == 2 and ph == 0 else [(dr, kk) for kk in range(4) for dr in range(n_a)]
+    for dr, kk in order:
+      for h in range(2):
+        acc = regs.acc + 4 * (ph * n_a + dr + u_m * h)
+        q = 2 * h + kk // 2
+        ms.append((mad_f16_rpt3(acc, 2 * regs.a[dr] + kk, 2 * regs.b[q] + 4 * (kk % 2), acc), (f"rb{q}", f"ra{ph}{dr}")))
+
+  def last_use(read: str) -> int:
+    return max(i for i, (_, uses) in enumerate(ms) if read in uses)
+
+  # prologue: pack the coordinates, read the first iteration's texels
+  asm.emit(nop(5))
+
+  def rows_ops(rr0: int, base: int, off: int) -> list[tuple[int, bool]]:
+    """For each of four rows, the instruction that makes its coordinate, and whether that takes row r - 1's, which then can't be read yet."""
+    ops = []
+    for r in range(n_a):
+      x = d[rr0 + r] - off
+      near = -512 <= x <= 511
+      ops.append((add_s_imm(regs.a[r], base, x) if near else add_s_reg(regs.a[r], regs.a[r - 1], sreg), not near))
+    return ops
+
+  asm.emit(*(b_load(q)[0] for q in range(4)))
+  for op, _ in rows_ops(0, ptr_a, 0):
+    asm.emit(op, nop(3))
+  asm.emit(nop(2))
+  asm.emit(*(b_load(q)[1] for q in range(4)), *(a_isam(r) for r in range(n_a)))
+  asm.emit(add_s_imm(ptr_b[0], ptr_b[0], b_dk), add_s_imm(ptr_b[1], ptr_b[1], b_dk))
+  if phases == 1:
+    asm.emit(add_s_imm(ptr_a, ptr_a, spec.a_dk_x))
+  asm.emit(nop(3))
+
+  # (first mad it may follow, instruction, its result's name, the results it needs). One with a + only has to be issued, not ready
+  queue: list[tuple[int, int, str, tuple[str, ...]]] = []
+
+  def put(at: int, insn: int, makes: str, *needs: str) -> None:
+    queue.append((at, insn, makes, needs))
+
+  def put_rows(ph: int, old: int, base: int, off: int, needs: tuple[str, ...]) -> None:
+    """The reads of four rows of A, into the registers that phase `old` used."""
+    ops = [*rows_ops(4 * ph, base, off), (0, False)]
+    for r in range(n_a):
+      at = last_use(f"ra{old}{r}")
+      put(at, ops[r][0], f"ca{ph}{r}", *([f"ca{ph}{r - 1}"] if ops[r][1] else []), *(needs if ph == 0 or not ops[r][1] else ()))
+      put(at, a_isam(r), f"ra{ph}{r}", f"ca{ph}{r}", *([f"+ca{ph}{r + 1}"] if ops[r + 1][1] else []))
+
+  if phases == 2:
+    base, off, rem, made = ptr_a, 0, 0, ""
+    if not -512 <= d[4] <= 511:
+      base, off, rem = tmp, d[4], d[4]
+    while rem:
+      far = stride is not None and abs(rem) >= abs(stride) > 511
+      st = stride if stride is not None and far else max(-512, min(511, rem))
+      src = tmp if made else ptr_a
+      put(-1, add_s_reg(tmp, src, sreg) if far else add_s_imm(tmp, src, st), made + "t", *([made] if made else []))
+      rem, made = rem - st, made + "t"
+    put_rows(1, 0, base, off, (made,) if made else ())
+    put(last_use("ra03"), add_s_imm(ptr_a, ptr_a, spec.a_dk_x), "pa", *(f"ca1{r}" for r in range(4)))
+  for q in range(4):
+    coord, read = b_load(q)
+    put(last_use(f"rb{q}"), coord, f"cb{q}")
+    put(last_use(f"rb{q}"), read, f"rb{q}", f"cb{q}")
+  put_rows(0, phases - 1, ptr_a, 0, ("pa",) if phases == 2 else ())
+  put(0, add_s_imm(ptr_b[0], ptr_b[0], b_dk), "pb0", "+cb0", "+cb1")
+  put(0, add_s_imm(ptr_b[1], ptr_b[1], b_dk), "pb1", "+cb2", "+cb3")
+  if phases == 1:
+    put(0, add_s_imm(ptr_a, ptr_a, spec.a_dk_x), "pa", *(f"+ca0{r}" for r in range(n_a)))
+  put(len(ms) - 8, and_b_imm(tmp, cnt, 0x3FF), "n", *(["+pa"] if phases == 2 else []))
+  put(len(ms) - 8, cmps_eq_imm(tmp, 0), "p", "n")
+  put(len(ms) - 8, add_s_imm(cnt, cnt, -1), "cnt", "+n")
+
+  start = len(asm.code)
+  waiting = {f"rb{q}" for q in range(4)} | {f"ra0{r}" for r in range(n_a)}
+  done: dict[str, int] = {}
+  cyc = 0
+
+  def drain(i: int, budget: int) -> int:
+    """Issues what may follow mad i, at most `budget` instructions, results first used 4 cycles later, 7 by a read."""
+    nonlocal cyc
+    n = 0
+    for it in list(queue):
+      at, insn, makes, needs = it
+      if n >= budget:
+        break
+      is_read = (insn >> 61) == 5
+      if at > i or any(x.lstrip("+") not in done or (x[0] != "+" and cyc - done[x] < (7 if is_read else 4)) for x in needs):
+        continue
+      asm.emit(insn)
+      if is_read:
+        waiting.add(makes)
+      done[makes] = cyc
+      cyc += 1
+      queue.remove(it)
+      n += 1
+    return n
+
+  for i, (insn, uses) in enumerate(ms):
+    if not waiting.isdisjoint(uses):
+      insn |= 1 << 60
+      waiting.clear()
+    asm.emit(insn)
+    cyc += 4
+    drain(i, 2)
+  idle = 0
+  while queue:
+    if not drain(len(ms), 99):
+      asm.emit(nop(0))
+      cyc += 1
+      idle += 1
+      assert idle < 64, queue
+  while cyc - done["p"] < 7:
+    asm.emit(nop(0))
+    cyc += 1
+  asm.emit(br_not_p0(start - len(asm.code)))
+  # the last reads are for an iteration that never comes. then the sums move down to where the rest expects them
+  asm.emit(nop(0, sy=True), nop(2))
+  for i in range(regs.acc, regs.acc + 8 * u_m, 4):
+    asm.emit(mov_f16(i - 1, i, rpt=3) | (1 << 43))
+  asm.emit(nop(4))
+
+
+# ---- WAVE CONSTANTS ----
+# One row of A and 32 columns of B per thread. All 128 threads of a wave need the same 32 columns, so the wave copies them from B's buffer
+# to the constant registers once, where otherwise every thread reads its own copy through the texture cache. Each wave has 16 steps of k
+# there. A column group's 16 steps are replaced by the next ones as soon as they are added up.
+
+
+def ldc_k(off_r: int, n: int) -> int:
+  """Copies `n` vec4s (a multiple of 4) from UBO 0 to c[a1.x], for the whole wave. `off_r` has the offset in vec4s."""
+  return (6 << 61) | (3 << 52) | (3 << 49) | ((n - 1) << 32) | (off_r << 24) | (1 << 22) | (0b011110 << 14) | (3 << 12)
+
+
+def getwid(dst: int) -> int:
+  """The wave's slot on its shader processor. They are given out from 15 down, without gaps if the kernel starts on an idle GPU."""
+  return (6 << 61) | (2 << 52) | (3 << 49) | (dst << 32) | (1 << 22) | (0b100101 << 14)
+
+
+def cov_u32u16(dst_h: int, src: int) -> int:
+  return (1 << 61) | (3 << 50) | (2 << 46) | (dst_h << 32) | src
+
+
+def mova(src_h: int) -> int:
+  """a0.x, each thread's own, in half registers"""
+  return (1 << 61) | (4 << 50) | (4 << 46) | (0xF4 << 32) | src_h
+
+
+def mova1(src_h: int) -> int:
+  """a1.x, one for the wave, in components. A ldc.k reads it late, so it may only change once (ss) says that the last one has."""
+  return (1 << 61) | (1 << 44) | (2 << 50) | (2 << 46) | (0xF5 << 32) | src_h
+
+
+def mad_f16_rpt3_const(dst_h: int, off: int, a_h: int, acc_h: int) -> int:
+  """(rpt3)mad.f16 dst, (r)hc<a0.x + off>, a, (r)acc"""
+  assert 0 <= off <= 511
+  return (0x63000000 << 32) | (a_h << 47) | (1 << 43) | (3 << 40) | (dst_h << 32) | (1 << 29) | (acc_h << 16) | (1 << 11) | (1 << 10) | off
+
+
+def _affine(node: ast.expr, dims: dict[str, int]) -> tuple[int, dict[str, int]] | None:
+  """`node` as a constant and a factor per id, if it is linear in them."""
+  zero = dict.fromkeys(dims, 0)
+  c0 = _eval_int_ast(node, zero)
+  coef = {d: _eval_int_ast(node, {**zero, d: 1}) - c0 if n > 1 else 0 for d, n in dims.items()}
+  for d, n in dims.items():
+    if any(_eval_int_ast(node, {**zero, d: i}) != c0 + i * coef[d] for i in range(n)):
+      return None
+  # no id changes another one's share
+  names = [d for d, n in dims.items() if n > 1]
+  for pick in itertools.product((0, 1, 2), repeat=len(names)):
+    env = {**zero, **{d: (0, 1, dims[d] - 1)[i] for d, i in zip(names, pick, strict=True)}}
+    if _eval_int_ast(node, env) != c0 + sum(coef[d] * env[d] for d in names):
+      return None
+  return c0, coef
+
+
+_WAVE_K = 16  # steps of k in the constants at once
+_WAVE_REGION = 4 * _WAVE_K  # vec4s of them
+_WAVE_FREGS = 16  # three waves per uSPTP, six per SP, with constants for eight
+_WAVE_A = ((6, 7), (8, 9))  # full registers for A's texels, for the 16 steps being added up and the next ones in turn
+_WAVE_OFF = 10  # r10 and r11 have B's next offset for each column group
+# r1.w has the next read's place in the constants
+
+
+@dataclass
+class _WaveConst:
+  wide_a: bool  # A's texels are read in pairs
+  gidx_step: dict[str, int]  # B's offset from one workgroup to the next, in vec4s
+  off: list[int]  # and for each of the 8 column groups
+
+
+def _plan_wave_const(spec: _GemmSpec, a_width: int, b_width: int) -> _WaveConst | None:
+  if spec.u_m != 1 or spec.u_n != 32 or len(spec.loops) != 1 or spec.k_iters % (_WAVE_K // 2) or spec.tex_a == spec.tex_b or spec.dot_mode:
+    return None
+  if spec.a_dk_x != 1 or spec.b_dk_x != 4 or spec.b_kk_dx != (0, 1, 2, 3):
+    return None
+  if any(rd.tex_idx == spec.tex_a for rd in spec.ep_reads.values()):
+    return None
+  if math.prod(d for n, d in spec.dims.items() if n.startswith("lidx")) != 128:
+    return None
+  ax = _affine(spec.a_base_x, spec.dims)
+  wide_a = ax is not None and not (a_width % 2 or ax[0] % 2 or any(c % 2 for c in ax[1].values()))
+  steps: dict[str, int] | None = None
+  off = []
+  for x, y in zip(spec.b_base_x, spec.b_base_y, strict=True):
+    fx, fy = _affine(x, spec.dims), _affine(y, spec.dims)
+    if fx is None or fy is None:
+      return None
+    c0, st = fy[0] * b_width + fx[0], {d: fy[1][d] * b_width + fx[1][d] for d in spec.dims}
+    # a ldc.k starts on a cache line, and every thread of the wave has to want the same columns
+    if c0 % 8 or any(c % 8 or (c and d.startswith("lidx")) for d, c in st.items()) or (steps is not None and steps != st):
+      return None
+    steps = st
+    off.append(c0 // 2)
+  assert steps is not None
+  return _WaveConst(wide_a, {d: c // 2 for d, c in steps.items() if c}, off)
+
+
+def _wave_a_reads(spec: _GemmSpec, w: _WaveConst, regs: tuple[int, ...]) -> list[int]:
+  """The isams for the next steps of k, each followed by the step to the next texel."""
+  if w.wide_a:
+    reads = [isam_u32(R(r), R(0, 0), spec.tex_a) for r in regs]
+  else:
+    reads = [isam_f16(R(2 * r + i), R(0, 0), spec.tex_a) for r in regs for i in range(2)]
+  return [x for rd in reads for x in (rd, add_s_imm(R(0, 0), R(0, 0), 1, ss=True))]
+
+
+def _wave_b_read(i: int) -> list[tuple[int, int]]:
+  """Column group i's next steps of k for the constants, with the cycles from one instruction to the next."""
+  place = 2 * R(1, 3)
+  step = add_s_imm(place, place, 2 * _WAVE_K * (1 if i < 7 else -7)) & ~(1 << 52)  # in half registers
+  return [(mova1(place), 0), (step, 0), (ldc_k(R(_WAVE_OFF) + i, _WAVE_K // 2), 6)]
+
+
+def _wave_prologue(asm: _A6xxAsm, spec: _GemmSpec, w: _WaveConst, id_regs: dict[str, int], t: list[int]) -> None:
+  """A's next position goes to r0.xy, a0.x to the wave's place in the constants, r1.w and r10 and r11 get what the reads of B need."""
+  asm.eval_int(spec.a_base_x, R(0, 0), id_regs, t)
+  if w.wide_a:
+    asm.emit(nop(5), shr_b_imm(R(0, 0), R(0, 0), 1))
+  asm.eval_int(spec.a_base_y, R(0, 1), id_regs, t)
+  base, slot, x = t[0], t[1], t[2]
+  asm.emit(mov_imm_s32(base, 0))
+  for d, c in w.gidx_step.items():
+    asm.emit(mov_imm_s32(x, c), nop(5), mul_u24_reg(x, x, id_regs[d]), nop(5), add_s_reg(base, base, x), nop(5))
+  for i, c in enumerate(w.off):
+    asm.emit(mov_imm_s32(R(_WAVE_OFF) + i, c))
+  asm.emit(nop(5))
+  for i in range(8):
+    asm.emit(add_s_reg(R(_WAVE_OFF) + i, R(_WAVE_OFF) + i, base))
+  asm.emit(nop(5), getwid(slot), nop(5), nop(0, sy=True, ss=True), nop(5))
+  asm.emit(and_b_imm(slot, slot, 512 // _WAVE_REGION - 1), nop(5), shl_b_imm(slot, slot, (4 * _WAVE_REGION).bit_length() - 1), nop(5))
+  asm.emit(cov_u32u16(2 * R(1, 3), slot), shl_b_imm(x, slot, 1), nop(5), cov_u32u16(2 * slot, x), nop(5), mova(2 * slot), nop(5))
+  # the first steps of k
+  for op in _wave_a_reads(spec, w, _WAVE_A[0]):
+    asm.emit(op, nop(5))
+  for i in range(8):
+    for op, _ in _wave_b_read(i):
+      asm.emit(op, nop(5))
+
+
+def _weave(asm: _A6xxAsm, ms: list[int], queue: list[tuple[int, int, int]], tail: list[tuple[int, int, int]]) -> None:
+  """The mads `ms`, with the rest put in between as soon as it may go: (first mad it follows, instruction, cycles after the one before).
+
+  `tail` is the loop's counter, with the compare second.
+  """
+  tail = list(tail)
+  cyc = last = p0 = 0
+  for i, insn in enumerate(ms):
+    asm.emit(insn)
+    cyc += 2  # of the 2.5 that a fast one takes
+    for lst in (tail, queue):
+      if lst and lst[0][0] <= i and cyc - last >= lst[0][2]:
+        _, op, _ = lst.pop(0)
+        asm.emit(op)
+        cyc += 4 if (op >> 40) & 3 and (op >> 61) == 2 else 1
+        last = cyc - 1
+        if lst is tail:
+          p0 = cyc
+  for _, op, gap in queue:
+    if (wait := gap - (cyc - last)) > 0:
+      asm.emit(nop(wait - 1))
+      cyc += wait
+    asm.emit(op)
+    cyc += 1
+    last = cyc - 1
+  assert not tail
+  if p0 and cyc - p0 < 7:
+    asm.emit(nop(6 - (cyc - p0)))
+
+
+def _wave_loop(asm: _A6xxAsm, spec: _GemmSpec, w: _WaveConst, acc_h: int) -> None:
+  start = len(asm.code)
+  for s in range(2):
+    ms = []
+    for c in range(8):
+      acc = acc_h + 4 * c
+      ms += [mad_f16_rpt3_const(acc, 4 * (_WAVE_K * c + kk), 2 * R(_WAVE_A[s][kk // 8]) + kk % 8, acc) for kk in range(_WAVE_K)]
+    ms[0] |= (1 << 60) | (1 << 44)
+    # (first mad it may follow, instruction, cycle distance to the one before it in the queue)
+    queue = [(0, add_s_imm(R(_WAVE_OFF + i), R(_WAVE_OFF + i), _WAVE_K // 2) | (1 << 43) | (3 << 40), 0) for i in range(2)]
+    queue += [(1, x, 0 if i % 2 else 7) for i, x in enumerate(_wave_a_reads(spec, w, _WAVE_A[1 - s]))]
+    queue += [(_WAVE_K * (i + 1) - 1, op, gap) for i in range(8) for op, gap in _wave_b_read(i)]
+    tail: list[tuple[int, int, int]] = []
+    if s == 1:
+      n = len(ms)
+      tail = [(n - 12, and_b_imm(R(1, 0), R(0, 2), 0x3FF), 0), (n - 11, cmps_eq_imm(R(1, 0), 0), 4), (n - 10, add_s_imm(R(0, 2), R(0, 2), -1), 0)]
+    _weave(asm, ms, queue, tail)
+  asm.emit(br_not_p0(start - len(asm.code)), nop(0, sy=True, ss=True), nop(5))
+
+
+def _assemble_gemm(
+  spec: _GemmSpec,
+  cl_abi: bool = True,
+  wide_b: bool = False,
+  order: str = "",
+  wave: _WaveConst | None = None,
+  half_tex: frozenset[int] = frozenset(),
+) -> tuple[list[int], int, int, int]:
   """Assemble A6xx machine code for `spec`. Returns `(insns, fregs, hregs, shmem_bytes)`.
 
   `cl_abi`: an OpenCL dispatch (CP_RUN_OPENCL) adds the group offsets in c7.xyz. CP_EXEC_CS, which IR3 kernels use, has none.
@@ -2173,7 +2554,12 @@ def _assemble_gemm(spec: _GemmSpec, cl_abi: bool = True, wide_b: bool = False, o
   #        r0..r1 loop state, hr4..hr5  (r2)     = 2 accs,  hr8..hr15  (r4..r7)   = 8 B, hr16       (r8.xy)    = 1 A
   #   1x4: fregs=10, hregs=20 (eff=10 -> 4 waves/SP, B=1 GEMV, 2x K-unroll 10 isams/iter, r3..r8 = 6 epilogue vec4 regs!)
   #        r0..r1 loop state, hr4       (r2.xy)  = 1 acc,   hr8..hr15  (r4..r7)   = 8 B, hr16..hr17 (r8)       = 2 A
-  if is_8x8:
+  if wave is not None:
+    fregs, hregs = _WAVE_FREGS, 2 * _WAVE_FREGS
+    acc_lo_hr, acc_hi_hr = 4, 5   # hr4..hr11
+    b_lo_hr, b_hi_hr, a_hr = 0, 0, 0
+    ep_base_r = 6
+  elif is_8x8:
     fregs, hregs = 16, 32
     acc_lo_hr, acc_hi_hr = 4, 12  # hr4..hr11 (lo), hr12..hr19 (hi)
     b_lo_hr, b_hi_hr = 20, 24     # hr20..hr23 (r10..11), hr24..hr27 (r12..13)
@@ -2289,6 +2675,12 @@ def _assemble_gemm(spec: _GemmSpec, cl_abi: bool = True, wide_b: bool = False, o
     ):
       swp_mode = "hi_base"
 
+  loop_regs, loop_rows = None, _packed_rows(spec)
+  if wide_b and u_n == 8 and len(spec.loops) == 1 and by_diff == 0 and loop_rows is not None:
+    swp_mode = "imm"
+    loop_regs = _loop_regs(u_m)
+    fregs, hregs = max(fregs, loop_regs.fregs), max(hregs, 2 * loop_regs.fregs)
+
   # 1x4 2x K-unroll eligibility (10 isam_f16 per (sy) for high DRAM bandwidth on B=1 GEMV!)
   unroll_1x4 = (
     is_1x4
@@ -2305,14 +2697,14 @@ def _assemble_gemm(spec: _GemmSpec, cl_abi: bool = True, wide_b: bool = False, o
   asm.eval_int(spec.b_base_x[0], R(0, 1), id_regs, p_temps)
   asm.eval_int(spec.b_base_x[1], R(0, 3), id_regs, p_temps)
   asm.eval_int(spec.a_base_y, R(1, 1), id_regs, p_temps)
-  wide_b = wide_b and u_n == 8
+  wide_b = wide_b and (u_n == 8 or unroll_1x4)
   b_dk_x = spec.b_dk_x
   if wide_b:
     asm.emit(nop(5), shr_b_imm(R(0, 1), R(0, 1), 1), shr_b_imm(R(0, 3), R(0, 3), 1))
     b_dk_x //= 2
 
   a_lin_stride: int | None = None
-  loop_iters_packed = (spec.k_iters // 2) if unroll_1x4 else spec.k_iters
+  loop_iters_packed = (spec.k_iters // 2) if unroll_1x4 else spec.k_iters // (_WAVE_K // 2 if wave is not None else 1)
   if swp_mode is not None:
     # SWP: keep b_y0 in r1.z, and b_y1 (or uniform A row stride S when by_diff==0) in r1.w!
     asm.eval_int(spec.b_base_y[0], R(1, 2), id_regs, p_temps)
@@ -2345,6 +2737,9 @@ def _assemble_gemm(spec: _GemmSpec, cl_abi: bool = True, wide_b: bool = False, o
     elif any(abs(d) > 511 for d in spec.a_row_dx) and a_unif_s is not None:
       a_lin_stride = a_unif_s
       asm.emit(mov_imm_s32(R(1, 2), a_unif_s), mov_imm_s32(R(1, 3), 2 * a_unif_s))
+
+  if wave is not None:
+    _wave_prologue(asm, spec, wave, id_regs, [R(r, c) for r in (4, 5) for c in range(4)])
 
   # Zero all accumulators
   n_zero_acc = (u_n if spec.dot_mode else (2 if unroll_1x4 else (u_m * (u_n // 4))))
@@ -2481,7 +2876,19 @@ def _assemble_gemm(spec: _GemmSpec, cl_abi: bool = True, wide_b: bool = False, o
       return [isam_u32(R(r), R(r), spec.tex_b) for r in (b0_r, b0_r + 1, b1_r, b1_r + 1)]
     return [isam_f16(2 * R(b_r) + 4 * kk, R(b_r + kk // 2, (kk % 2) * 2), spec.tex_b) for b_r in (b0_r, b1_r) for kk in range(4)]
 
-  if swp_mode is not None:
+  if wave is not None:
+    _wave_loop(asm, spec, wave, R(acc_lo_hr, 0))
+
+  elif loop_regs is not None:
+    t0, t1 = R(1, 0), R(1, 2)  # r1.y is A's y, r1.z B's
+    asm.emit(nop(3), shl_b_imm(t0, R(1, 1), 16), shl_b_imm(t1, R(1, 2), 16), nop(4))
+    asm.emit(or_b_reg(R(0, 0), R(0, 0), t0), or_b_reg(R(0, 1), R(0, 1), t1), or_b_reg(R(0, 3), R(0, 3), t1))
+    if loop_rows is not None and loop_rows[1] is not None:
+      asm.emit(mov_imm_s32(R(1, 1), loop_rows[1]))
+    for i in range(loop_regs.acc, loop_regs.acc + 8 * u_m, 4):
+      asm.emit(mov_f16_imm0(i) | (3 << 40))
+    _emit_loop(asm, spec, loop_regs)
+  elif swp_mode is not None:
     # === SOFTWARE-PIPELINED 8x8 / 4x8 INNER LOOP (zero (ss), overlapped isam + MADs, 288 GF!) ===
     b0_r, b1_r, a_r = (10, 12, 14) if is_8x8 else (6, 8, 10)
     by1_reg = R(1, 2) if swp_mode == "lin_r1w" else R(1, 3)
@@ -2841,42 +3248,61 @@ def _assemble_gemm(spec: _GemmSpec, cl_abi: bool = True, wide_b: bool = False, o
     loop_start = len(asm.code)
     if unroll_1x4:
       # === 1x4 2x K-UNROLLED B=1 GEMV (10 isam_f16 in 1 burst -> 1 (sy) -> 8 (rpt3)mad.f16!) ===
-      asm.emit(
-        shr_b_imm(R(4, 1), R(0, 2), 18),  # b_y0
-        _b_x_op(R(4, 0), R(0, 1), kdx[0]),
-        _b_x_op(R(4, 2), R(0, 1), kdx[1]),
-        _b_x_op(R(5, 0), R(0, 1), kdx[2]),
-        _b_x_op(R(5, 2), R(0, 1), kdx[3]),
-        _b_x_op(R(6, 0), R(0, 1), kdx[0] + spec.b_dk_x),
-        _b_x_op(R(6, 2), R(0, 1), kdx[1] + spec.b_dk_x),
-        _b_x_op(R(7, 0), R(0, 1), kdx[2] + spec.b_dk_x),
-        _b_x_op(R(7, 2), R(0, 1), kdx[3] + spec.b_dk_x),
-        mov_f32(R(4, 3), R(4, 1)),
-        mov_f32(R(5, 1), R(4, 1)),
-        mov_f32(R(5, 3), R(4, 1)),
-        mov_f32(R(6, 1), R(4, 1)),
-        mov_f32(R(6, 3), R(4, 1)),
-        mov_f32(R(7, 1), R(4, 1)),
-        mov_f32(R(7, 3), R(4, 1)),
-        mov_f32(R(8, 0), R(0, 0)),
-        mov_f32(R(8, 1), R(1, 1)),
-        add_s_imm(R(8, 2), R(0, 0), spec.a_dk_x),
-        mov_f32(R(8, 3), R(1, 1)),
-        nop(3),
-        isam_f16(R(b_lo_hr + 0, 0), R(4, 0), spec.tex_b),
-        isam_f16(R(b_lo_hr + 1, 0), R(4, 2), spec.tex_b),
-        isam_f16(R(b_lo_hr + 2, 0), R(5, 0), spec.tex_b),
-        isam_f16(R(b_lo_hr + 3, 0), R(5, 2), spec.tex_b),
-        isam_f16(R(b_hi_hr + 0, 0), R(6, 0), spec.tex_b),
-        isam_f16(R(b_hi_hr + 1, 0), R(6, 2), spec.tex_b),
-        isam_f16(R(b_hi_hr + 2, 0), R(7, 0), spec.tex_b),
-        isam_f16(R(b_hi_hr + 3, 0), R(7, 2), spec.tex_b),
-        isam_f16(R(a_hr + 0, 0), R(8, 0), spec.tex_a),
-        isam_f16(R(a_hr + 1, 0), R(8, 2), spec.tex_a),
-        and_b_imm(R(1, 0), R(0, 2), 0x3FF),
-        add_s_imm(R(0, 0), R(0, 0), 2 * spec.a_dk_x),
-        add_s_imm(R(0, 1), R(0, 1), 2 * spec.b_dk_x),
-      )
+      if wide_b:
+        dx = [kdx[0] // 2, kdx[2] // 2, kdx[0] // 2 + b_dk_x, kdx[2] // 2 + b_dk_x]
+        asm.emit(
+          shr_b_imm(R(4, 1), R(0, 2), 18),  # b_y0
+          *(_b_x_op(R(4 + i, 0), R(0, 1), d) for i, d in enumerate(dx)),
+          mov_f32(R(8, 0), R(0, 0)),
+          mov_f32(R(8, 1), R(1, 1)),
+          add_s_imm(R(8, 2), R(0, 0), spec.a_dk_x),
+          mov_f32(R(8, 3), R(1, 1)),
+          *(mov_f32(R(r, 1), R(4, 1)) for r in (5, 6, 7)),
+          nop(5),
+          *(isam_u32(R(r), R(r), spec.tex_b) for r in range(4, 8)),
+          isam_f16(R(a_hr + 0, 0), R(8, 0), spec.tex_a),
+          isam_f16(R(a_hr + 1, 0), R(8, 2), spec.tex_a),
+          and_b_imm(R(1, 0), R(0, 2), 0x3FF),
+          add_s_imm(R(0, 0), R(0, 0), 2 * spec.a_dk_x),
+          add_s_imm(R(0, 1), R(0, 1), 2 * b_dk_x),
+        )
+      else:
+        asm.emit(
+          shr_b_imm(R(4, 1), R(0, 2), 18),  # b_y0
+          _b_x_op(R(4, 0), R(0, 1), kdx[0]),
+          _b_x_op(R(4, 2), R(0, 1), kdx[1]),
+          _b_x_op(R(5, 0), R(0, 1), kdx[2]),
+          _b_x_op(R(5, 2), R(0, 1), kdx[3]),
+          _b_x_op(R(6, 0), R(0, 1), kdx[0] + spec.b_dk_x),
+          _b_x_op(R(6, 2), R(0, 1), kdx[1] + spec.b_dk_x),
+          _b_x_op(R(7, 0), R(0, 1), kdx[2] + spec.b_dk_x),
+          _b_x_op(R(7, 2), R(0, 1), kdx[3] + spec.b_dk_x),
+          mov_f32(R(4, 3), R(4, 1)),
+          mov_f32(R(5, 1), R(4, 1)),
+          mov_f32(R(5, 3), R(4, 1)),
+          mov_f32(R(6, 1), R(4, 1)),
+          mov_f32(R(6, 3), R(4, 1)),
+          mov_f32(R(7, 1), R(4, 1)),
+          mov_f32(R(7, 3), R(4, 1)),
+          mov_f32(R(8, 0), R(0, 0)),
+          mov_f32(R(8, 1), R(1, 1)),
+          add_s_imm(R(8, 2), R(0, 0), spec.a_dk_x),
+          mov_f32(R(8, 3), R(1, 1)),
+          nop(3),
+          isam_f16(R(b_lo_hr + 0, 0), R(4, 0), spec.tex_b),
+          isam_f16(R(b_lo_hr + 1, 0), R(4, 2), spec.tex_b),
+          isam_f16(R(b_lo_hr + 2, 0), R(5, 0), spec.tex_b),
+          isam_f16(R(b_lo_hr + 3, 0), R(5, 2), spec.tex_b),
+          isam_f16(R(b_hi_hr + 0, 0), R(6, 0), spec.tex_b),
+          isam_f16(R(b_hi_hr + 1, 0), R(6, 2), spec.tex_b),
+          isam_f16(R(b_hi_hr + 2, 0), R(7, 0), spec.tex_b),
+          isam_f16(R(b_hi_hr + 3, 0), R(7, 2), spec.tex_b),
+          isam_f16(R(a_hr + 0, 0), R(8, 0), spec.tex_a),
+          isam_f16(R(a_hr + 1, 0), R(8, 2), spec.tex_a),
+          and_b_imm(R(1, 0), R(0, 2), 0x3FF),
+          add_s_imm(R(0, 0), R(0, 0), 2 * spec.a_dk_x),
+          add_s_imm(R(0, 1), R(0, 1), 2 * spec.b_dk_x),
+        )
       if spec.dot_mode:
         # 1x4 dot-product 2x K-unroll: 4 distinct half4 partial dots hr4..hr7 (ZERO nops between MADs!)
         for j in range(4):
@@ -3378,7 +3804,7 @@ def _assemble_gemm(spec: _GemmSpec, cl_abi: bool = True, wide_b: bool = False, o
         asm.emit(nop(0, sy=True))
         loaded_g = g_names
 
-      src_hr = (acc_lo_hr if hn == 0 else acc_hi_hr) + rr
+      src_hr = acc_lo_hr + hn * (acc_hi_hr - acc_lo_hr) + rr
       asm.emit(cov_f16f32(R(acc_f32_r, 0), R(src_hr, 0), rpt=3), nop(3))
       if not _emit_hr_gather_dag(asm, vroot, acc_f32_r, out_r, cached_hr, {(g_names, g_lane): g_hrs}):
         ok_g = False
@@ -3393,10 +3819,42 @@ def _assemble_gemm(spec: _GemmSpec, cl_abi: bool = True, wide_b: bool = False, o
   cached_rds: dict[str, int] = {}
   prev_wr: _ImgWrite | None = None
 
+  # Wave constants leave registers after r11 that hold several writes' RGBA16F reads, all issued at once
+  pre_hr: dict[str, int] = {}
+  pre_wait = False
+
+  def _preload(items: list[Any]) -> None:
+    nonlocal pre_wait
+    names: list[str] = []
+    for _, _, rds, vg, _ in items:
+      new = [rn for rn in sorted(rds) if rn not in names and spec.ep_reads[rn].tex_idx in half_tex]
+      if vg or len(names) + len(new) > 2 * (fregs - 12):
+        break
+      names += new
+    pre_hr.clear()
+    used = set(cached_rds.values())
+    temps = [R(0, 2), R(1, 3), R(crd_r, 2), R(crd_r, 3)] + [R(r, c) for r in (B, B + 2, B + 3, B + 4, B + 5) if r not in used for c in range(4)]
+    for i, rn in enumerate(names):
+      rd, dst = spec.ep_reads[rn], R(12 + i // 2, 2 * (i % 2))
+      for prev in reversed(names[:i]):
+        dx, dy = (_const_diff(a, b, spec.dims) for a, b in ((rd.x_ast, spec.ep_reads[prev].x_ast), (rd.y_ast, spec.ep_reads[prev].y_ast)))
+        if dx is not None and dy is not None:
+          asm.add_imm(dst, R(pre_hr[prev], 0) // 2, dx, tmp=R(0, 2))
+          asm.add_imm(dst + 1, R(pre_hr[prev], 0) // 2 + 1, dy, tmp=R(1, 3))
+          break
+      else:
+        asm.eval_int(rd.x_ast, dst, ep_id_regs, temps)
+        asm.eval_int(rd.y_ast, dst + 1, ep_id_regs, temps)
+      asm.emit(nop(5))
+      pre_hr[rn] = 24 + i
+    for rn in names:
+      asm.emit(isam_f16(R(pre_hr[rn], 0), R(pre_hr[rn], 0) // 2, spec.ep_reads[rn].tex_idx))
+    pre_wait = bool(names)
+
   wi = 0
   while not hr_gather_done and wi < len(wr_meta):
     # Fast path B: batch 4 consecutive simple `acc + unique_bias` writes (e.g. Q@K^T mask add: 4x fewer (sy) stalls!)
-    if not cached_rds and wi + 4 <= len(wr_meta):
+    if wave is None and not cached_rds and wi + 4 <= len(wr_meta):
       grp = wr_meta[wi : wi + 4]
       def _is_simple_add_rd(item: tuple[_ImgWrite, set[int], set[str], Any, Any]) -> str | None:
         _, _, rds, vg, vm = item
@@ -3425,7 +3883,7 @@ def _assemble_gemm(spec: _GemmSpec, cl_abi: bool = True, wide_b: bool = False, o
           rr_g, hn_g = vm_g[1]
           _step_wr_coord(wr_g, prev_wr, {B + 4, B + 5})
           prev_wr = wr_g
-          src_hr = (acc_lo_hr if hn_g == 0 else acc_hi_hr) + rr_g
+          src_hr = acc_lo_hr + hn_g * (acc_hi_hr - acc_lo_hr) + rr_g
           asm.emit(
             cov_f16f32(R(acc_f32_r, 0), R(src_hr, 0), rpt=3),
             cov_f16f32(R(out_r, 0), R(b_hrs[gi], 0), rpt=3),
@@ -3438,6 +3896,8 @@ def _assemble_gemm(spec: _GemmSpec, cl_abi: bool = True, wide_b: bool = False, o
         wi += 4
         continue
 
+    if wave is not None and any(rn not in pre_hr and spec.ep_reads[rn].tex_idx in half_tex for rn in wr_meta[wi][2]):
+      _preload(wr_meta[wi:])
     wr, needed_bufs, needed_reads, v_gathers, vmatch = wr_meta[wi]
     wi += 1
     _step_wr_coord(wr, prev_wr, set(cached_rds.values()))
@@ -3460,6 +3920,10 @@ def _assemble_gemm(spec: _GemmSpec, cl_abi: bool = True, wide_b: bool = False, o
       dst_v = next(s for s in (B + 3, B + 4, B + 5) if s not in used_slots)
       used_slots.add(dst_v)
       rd_vregs[rname] = dst_v
+      if rname in pre_hr:
+        asm.emit(cov_f16f32(R(dst_v, 0), R(pre_hr[rname], 0), rpt=3, sy=pre_wait))
+        pre_wait = False
+        continue
       rd = spec.ep_reads[rname]
       c_temps = [R(0, 2), R(1, 3)] + [
         R(r, c) for r in (B + 0, B + 2, B + 3, B + 4, B + 5) if r not in used_slots or r == dst_v for c in range(4)
@@ -3472,6 +3936,8 @@ def _assemble_gemm(spec: _GemmSpec, cl_abi: bool = True, wide_b: bool = False, o
         cached_rds[rname] = dst_v
     if issued_any:
       asm.emit(nop(0, sy=True))
+    elif pre_hr:
+      asm.emit(nop(2))
 
     # Materialize any transposed 4-read gathers `(r0.k, r1.k, r2.k, r3.k)` into 1 vec4 slot using free B+0, B+2!
     for gk in v_gathers:
@@ -3503,7 +3969,7 @@ def _assemble_gemm(spec: _GemmSpec, cl_abi: bool = True, wide_b: bool = False, o
     clobbered_crd = False
     if vmatch is not None:
       vroot, (rr, hn) = vmatch
-      src_hr = (acc_lo_hr if hn == 0 else acc_hi_hr) + rr
+      src_hr = acc_lo_hr + hn * (acc_hi_hr - acc_lo_hr) + rr
       asm.emit(cov_f16f32(R(acc_f32_r, 0), R(src_hr, 0), rpt=3), nop(3))
       # First try keeping reusable cached_rds preserved across writes!
       preserve = set(cached_rds.values())
@@ -3539,7 +4005,7 @@ def _assemble_gemm(spec: _GemmSpec, cl_abi: bool = True, wide_b: bool = False, o
       acc_regs: dict[int, int] = {}
       if len(hr_groups) == 1:
         rr, hn = next(iter(hr_groups))
-        src_hr = (acc_lo_hr if hn == 0 else acc_hi_hr) + rr
+        src_hr = acc_lo_hr + hn * (acc_hi_hr - acc_lo_hr) + rr
         asm.emit(cov_f16f32(R(acc_f32_r, 0), R(src_hr, 0), rpt=3), nop(4))
         for bi in needed_bufs:
           acc_regs[bi] = R(acc_f32_r, spec.buf_map[bi][2])
@@ -3548,7 +4014,7 @@ def _assemble_gemm(spec: _GemmSpec, cl_abi: bool = True, wide_b: bool = False, o
           raise ValueError("Write references >4 distinct accumulators across multiple half4s")
         for si, bi in enumerate(sorted(needed_bufs)):
           rr, hn, ln = spec.buf_map[bi]
-          src_hr = (acc_lo_hr if hn == 0 else acc_hi_hr) + rr
+          src_hr = acc_lo_hr + hn * (acc_hi_hr - acc_lo_hr) + rr
           asm.emit(cov_f16f32(R(acc_f32_r, si), R(src_hr, ln), rpt=0))
           acc_regs[bi] = R(acc_f32_r, si)
         asm.emit(nop(4))
@@ -3641,7 +4107,9 @@ def try_compile_a6xx_gemm(src: str, lib: bytes) -> bytes | None:
 
 def _can_widen_b(spec: _GemmSpec, width: int) -> bool:
   """Whether B's texels always come in aligned pairs, so that two RGBA16F texels can be read as one RGBA32_UINT."""
-  if spec.u_n != 8 or width % 2 or any(b_dx % 2 for _, _, _, b_dx in spec.loops):
+  # the 1x4 loop that takes two steps of k at a time
+  two_k = (spec.u_m, spec.u_n, len(spec.loops)) == (1, 4, 1) and spec.k_iters % 2 == 0
+  if not (spec.u_n == 8 or two_k) or width % 2 or any(b_dx % 2 for _, _, _, b_dx in spec.loops):
     return False
   if any(spec.b_kk_dx[i] % 2 or spec.b_kk_dx[i + 1] != spec.b_kk_dx[i] + 1 for i in (0, 2)):
     return False
@@ -3669,16 +4137,24 @@ def compile_ir3_gemm(src: str, fp16_params: frozenset[int] = frozenset()) -> byt
   `src` is the kernel as tinygrad's OpenCL renderer writes it, only read for its structure.
   `fp16_params` has the slots of the arguments stored as RGBA16F.
   Returns the library, or `None` for a kernel that is left to IR3. It ends with a mask of the textures to bind as RGBA32_UINT
-  at half their width, and `A6XX_T128_MERG_MAGIC`.
+  at half their width, in its high half one more than the slot of the argument that is read as UBO 0, and `A6XX_T128_MERG_MAGIC`.
   """
   spec = _parse_kernel(src)
   if spec is None:
     return None
   textures = re.findall(r"read_only image2d_t data(\d+)_\d+_(\d+)_4", src)
   slot_b, width_b = map(int, textures[spec.tex_b])
+  slot_a, width_a = map(int, textures[spec.tex_a])
+  wave = _plan_wave_const(spec, width_a, width_b) if {slot_a, slot_b} <= fp16_params else None
+  half_tex = frozenset(i for i, (slot, _) in enumerate(textures) if int(slot) in fp16_params)
+  if (spec.u_m, spec.u_n) == (1, 32) and wave is None:
+    return None
   wide_b = spec.tex_a != spec.tex_b and slot_b in fp16_params and _can_widen_b(spec, width_b)
   try:
-    insns, fregs, hregs, shmem_bytes = _assemble_gemm(spec, cl_abi=False, wide_b=wide_b, order=_interleaved_order(spec.dims))
+    if wave is not None:
+      insns, fregs, hregs, shmem_bytes = _assemble_gemm(spec, cl_abi=False, wave=wave, half_tex=half_tex)
+    else:
+      insns, fregs, hregs, shmem_bytes = _assemble_gemm(spec, cl_abi=False, wide_b=wide_b, order=_interleaved_order(spec.dims))
   except Exception:
     return None
   from tinygrad.runtime.autogen import mesa
@@ -3699,5 +4175,7 @@ def compile_ir3_gemm(src: str, fp16_params: frozenset[int] = frozenset()) -> byt
   for i in range(n_tex):
     v.image_mapping.tex_to_image[i] = i
   v.num_uavs = n_tex + 1  # textures, and the image it writes
-  wide = wide_b << spec.tex_b
-  return bytes(v) + bytes(mesa.struct_ir3_const_state()) + code + struct.pack("<I", wide) + A6XX_T128_MERG_MAGIC
+  flags = wide_b << spec.tex_b
+  if wave is not None:
+    flags = wave.wide_a << spec.tex_a | (slot_b + 1) << 16
+  return bytes(v) + bytes(mesa.struct_ir3_const_state()) + code + struct.pack("<I", flags) + A6XX_T128_MERG_MAGIC

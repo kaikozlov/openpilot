@@ -109,6 +109,9 @@ if os.environ.get("OPENPILOT_QCOM_OPT") == "1":
         return d
     return None
 
+  # only for IR3's hand-written kernels. one that is tiled for wave constants, but whose images turn out not to allow them, is tiled again without
+  wave_tiling = {"allowed": False, "chosen": False}
+
   def _try_a6xx_gemm_tile(k: Scheduler) -> Scheduler | None:
     """Detect outer-product 2D image2d_t GEMM / 1x1-Conv / Attn@V kernels and tile for A6xx T128+MERGEDREGS."""
     if os.environ.get("OPENPILOT_A6XX_GEMM", "1") == "0" or not IMAGE:
@@ -251,6 +254,18 @@ if os.environ.get("OPENPILOT_QCOM_OPT") == "1":
     ]
     fallback_2d = [(32, 4)]
 
+    def _try_wave_const() -> tuple[int, int, list[int], list[int], int] | None:
+      """One row by 32 columns per thread, where the 128 rows of a wave share B's columns (see WAVE CONSTANTS in a6xx_gemm)."""
+      if not wave_tiling["allowed"] or not hasattr(ops_qcom, "CPRenderer") or os.environ.get("OPENPILOT_A6XX_WAVE_CONST", "1") == "0":
+        return None
+      if len(rdims) != 1 or k4 % 8 or n_cap is not None or n4 % 8 or not all(i.src[0].dtype == dtypes.half for i in (idx0, idx1)):
+        return None
+      m_fac = _split_into_factors(128, [int(kt.full_shape[a]) for a in m_axes])
+      if m_fac is None or len([f for f in m_fac if f > 1]) > 3:
+        return None
+      wave_tiling["chosen"] = True
+      return 1, 8, m_fac, [1] * len(n_axes), 1
+
     force_um = int(os.environ.get("OPENPILOT_A6XX_FORCE_UM", "0"))
     chosen: tuple[int, int, list[int], list[int], int] | None = None
 
@@ -334,6 +349,9 @@ if os.environ.get("OPENPILOT_QCOM_OPT") == "1":
       )
       if chosen is None and k4 >= 48:
         chosen = _try_tile(4, 1, 8, balanced_2d, True) or _try_tile(4, 1, 8, balanced_2d, False)
+      # splitting K adds up in another order, so those kernels keep their tile
+      if chosen is not None and chosen[4] == 1:
+        chosen = _try_wave_const() or chosen
 
     if chosen is None:
       return None
@@ -345,7 +363,8 @@ if os.environ.get("OPENPILOT_QCOM_OPT") == "1":
     try:
       if u_n_vec > 1:
         n_rngs[-1] = kt.apply_opt(Opt(OptOps.SPLIT, kt.rngs.index(n_rngs[-1]), (u_n_vec, AxisType.UPCAST)))[0]
-      m_rngs[-1] = kt.apply_opt(Opt(OptOps.SPLIT, kt.rngs.index(m_rngs[-1]), (u_m, AxisType.UPCAST)))[0]
+      if u_m > 1:
+        m_rngs[-1] = kt.apply_opt(Opt(OptOps.SPLIT, kt.rngs.index(m_rngs[-1]), (u_m, AxisType.UPCAST)))[0]
       # Apply N locals first (innermost -> lidx0), then M locals (-> lidx1), then Split-K (-> lidx2)
       for rng, fac in reversed(list(zip(n_rngs, n_fac, strict=True))):
         if fac > 1:
@@ -946,11 +965,16 @@ if os.environ.get("OPENPILOT_QCOM_OPT") == "1":
 
   def _qcom_do_to_program(ast: UOp, renderer: Any) -> UOp:
     if isinstance(renderer, IR3Renderer) and ast.op is Ops.SINK and os.environ.get("OPENPILOT_A6XX_GEMM", "1") != "0":
-      try:
-        fp16_params = frozenset(u.arg.slot for u in ast.toposort() if u.op is Ops.PARAM and u.dtype == dtypes.half)
-        return _orig_do_to_program(ast, _GemmRenderer(renderer.target, fp16_params))
-      except _NotAGemm:
-        pass
+      fp16_params = frozenset(u.arg.slot for u in ast.toposort() if u.op is Ops.PARAM and u.dtype == dtypes.half)
+      for wave_const in (True, False):
+        wave_tiling["allowed"], wave_tiling["chosen"] = wave_const, False
+        try:
+          return _orig_do_to_program(ast, _GemmRenderer(renderer.target, fp16_params))
+        except _NotAGemm:
+          if not wave_tiling["chosen"]:
+            break
+        finally:
+          wave_tiling["allowed"] = False
     return _orig_do_to_program(ast, renderer)
 
   cast(Any, codegen).do_to_program = _qcom_do_to_program
@@ -963,7 +987,10 @@ if os.environ.get("OPENPILOT_QCOM_OPT") == "1":
     self._a6xx_t128_merg = is_t128m
     _orig_pd_init(self, dev, obj)
     # which textures an IR3 GEMM reads two RGBA16F texels at a time
-    self._a6xx_wide_tex = int.from_bytes(obj.lib[: -len(A6XX_T128_MERG_MAGIC)][-4:], "little") if is_t128m and self.NIR else 0
+    flags = int.from_bytes(obj.lib[: -len(A6XX_T128_MERG_MAGIC)][-4:], "little") if is_t128m and self.NIR else 0
+    self._a6xx_wide_tex = flags & 0xFFFF
+    # the argument it copies to the constant registers itself
+    self._a6xx_wave_const = (flags >> 16) - 1 if flags >> 16 else None
     if is_t128m:
       eff = max(1, self.fregs, (self.hregs + 1) // 2)
       self.max_threads = min(1024, ((384 * 32) // (eff * 128)) * 128)
@@ -977,6 +1004,9 @@ if os.environ.get("OPENPILOT_QCOM_OPT") == "1":
   _orig_wge = ops_qcom.qreg.a6xx_sp_cs_wge_cntl
   _orig_tex0 = ops_qcom.qreg.a6xx_tex_const_0
   _orig_tex1 = ops_qcom.qreg.a6xx_tex_const_1
+  _orig_mode = ops_qcom.qreg.a6xx_sp_mode_cntl
+  _orig_cntl1 = ops_qcom.qreg.a6xx_sp_cs_cntl_1
+  _orig_const = ops_qcom.qreg.a6xx_sp_cs_const_config
 
   def _wide_tex_regs(mask: int) -> tuple[Any, Any]:
     """Texture descriptors in qcom_kernargs' order, where those in `mask` become RGBA32_UINT at half the width."""
@@ -1104,6 +1134,7 @@ if os.environ.get("OPENPILOT_QCOM_OPT") == "1":
       unflushed: list[tuple[Any, int, int] | None] = []
       inited_nir: bool | None = None
       border_set = False
+      wave_const = False
       out: list[Any] = []
 
       def _reset() -> None:
@@ -1150,13 +1181,17 @@ if os.environ.get("OPENPILOT_QCOM_OPT") == "1":
             # Adreno 630: naked CACHE_INVALIDATE can discard dirty UCHE lines from stib; always use CACHE_FLUSH_TS + WFI
             # on true RAW / global-WAW / start-of-queue boundaries, and elide barriers entirely on independent dispatches.
             need_flush = need_init or raw_uav or raw_glob or waw_glob
-            need_wfi = need_flush or waw_uav or war_any
+            # A wave's constants are only its own if the kernel starts on an idle GPU, and the constants' mode changes with it.
+            ubo = data._a6xx_wave_const
+            new_mode = wave_const != (ubo is not None)
+            wave_const = ubo is not None
+            need_wfi = need_flush or waw_uav or war_any or wave_const or new_mode
             elide_upd = dep_mode >= 2 and not need_init
 
             def _filt_pkt4(
               reg: int,
               *vals: Any,
-              _need_init: bool = need_init,
+              _need_init: bool = need_init or new_mode,
               _elide_upd: bool = elide_upd,
             ) -> list[Any]:
               nonlocal border_set
@@ -1176,6 +1211,7 @@ if os.environ.get("OPENPILOT_QCOM_OPT") == "1":
               _need_init: bool = need_init,
               _need_wfi: bool = need_wfi,
               _need_flush: bool = need_flush,
+              _ubo: Any = None if ubo is None else kargs[ubo],
             ) -> list[Any]:
               if not _need_init and opcode == ops_qcom.mesa.CP_SET_MARKER:
                 return []
@@ -1190,6 +1226,16 @@ if os.environ.get("OPENPILOT_QCOM_OPT") == "1":
                   unflushed.clear()
                   return _orig_qcf(ctx) + _orig_pkt7(ops_qcom.mesa.CP_WAIT_FOR_IDLE)
                 return _orig_pkt7(ops_qcom.mesa.CP_WAIT_FOR_IDLE)
+              if opcode == ops_qcom.mesa.CP_EXEC_CS and _ubo is not None:
+                return _orig_pkt7(
+                  ops_qcom.mesa.CP_LOAD_STATE6_FRAG,
+                  ops_qcom.qreg.cp_load_state6_0(
+                    state_type=ops_qcom.mesa.ST6_UBO, state_src=ops_qcom.mesa.SS6_DIRECT, state_block=ops_qcom.mesa.SB6_CS_SHADER, num_unit=1
+                  ),
+                  0,
+                  0,
+                  _ubo + (0x7FFF << 49),
+                ) + _orig_pkt7(opcode, *vals)
               return _orig_pkt7(opcode, *vals)
 
             ops_qcom.pkt4 = _filt_pkt4
@@ -1204,6 +1250,10 @@ if os.environ.get("OPENPILOT_QCOM_OPT") == "1":
               | ops_qcom.mesa.A6XX_SP_CS_CNTL_0_MERGEDREGS
             )
             ops_qcom.qreg.a6xx_sp_cs_wge_cntl = lambda *a, **kw: _orig_wge(*a, **(kw | {"threadsize": ops_qcom.mesa.THREAD128}))
+            if ops_qcom.qcom_build_program(prg, ctx)[0]._a6xx_wave_const is not None:
+              ops_qcom.qreg.a6xx_sp_mode_cntl = lambda *a, **kw: _orig_mode(*a, **(kw | {"constant_demotion_enable": False}))
+              ops_qcom.qreg.a6xx_sp_cs_cntl_1 = lambda *a, **kw: _orig_cntl1(*a, **(kw | {"constantrammode": ops_qcom.mesa.CONSTLEN_512}))
+              ops_qcom.qreg.a6xx_sp_cs_const_config = lambda *a, **kw: _orig_const(*a, **(kw | {"constlen": 512 // 4}))
             if wide_tex := ops_qcom.qcom_build_program(prg, ctx)[0]._a6xx_wide_tex:
               ops_qcom.qreg.a6xx_tex_const_0, ops_qcom.qreg.a6xx_tex_const_1 = _wide_tex_regs(wide_tex)
           elif is_shuffle:
@@ -1227,6 +1277,9 @@ if os.environ.get("OPENPILOT_QCOM_OPT") == "1":
               ops_qcom.qreg.a6xx_sp_cs_wge_cntl = _orig_wge
               ops_qcom.qreg.a6xx_tex_const_0 = _orig_tex0
               ops_qcom.qreg.a6xx_tex_const_1 = _orig_tex1
+              ops_qcom.qreg.a6xx_sp_mode_cntl = _orig_mode
+              ops_qcom.qreg.a6xx_sp_cs_cntl_1 = _orig_cntl1
+              ops_qcom.qreg.a6xx_sp_cs_const_config = _orig_const
         else:
           if dep_mode > 0 and u.op is not Ops.PARAM:
             is_wait_or_ts = u.op is Ops.BACKEDGE or (
