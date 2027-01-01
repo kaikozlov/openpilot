@@ -94,6 +94,27 @@ class TestMiciNavigation(OpenpilotTestCase):
     with patch.object(navigation, 'latest_gps_source', lambda _: None):  # has something to say
       self.assertEqual(width(100, 15), navigation.PANEL_WIDTH)
 
+  def test_zoom(self):
+    from openpilot.selfdrive.navigation import model_map
+    from openpilot.selfdrive.ui.mici.onroad import navigation
+    panel, instruction, car = self._panel(navigation)
+    car.vEgo = 12.0
+
+    def zoom(distance: float, seconds: float = 3.0) -> float:
+      instruction.maneuverDistance = distance
+      for _ in range(round(seconds * navigation.gui_app.target_fps)):
+        panel._update_state()
+        value = panel._update_zoom(panel._attention.x)
+      return value
+
+    self.assertAlmostEqual(zoom(5000), navigation.FAR_ZOOM, places=2)
+    zooms = [zoom(distance, 0.1) for distance in np.arange(400, 0, -1.2)]
+    self.assertTrue(((0 <= np.diff(zooms)) & (np.diff(zooms) < 0.02)).all())  # only in, and slowly
+    self.assertAlmostEqual(zooms[-1], navigation.NEAR_ZOOM, places=2)
+    for distance in (0, 50, 100, 140):  # not under the text
+      row = navigation.NEAR_TRIP_ROW - navigation.CAR_ABOVE - distance / model_map.METERS_PER_PIXEL * zoom(distance)
+      self.assertGreater(row, navigation.MAP_TOP + 18)
+
   def test_route_used(self):
     from openpilot.selfdrive.navigation import model_map
     from openpilot.selfdrive.navigation.map_view import ROUTE_COLOR

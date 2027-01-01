@@ -35,21 +35,21 @@ MAX_COAST = 1.0  # seconds the map moves on by itself after a frame
 MAP_PERIOD = 1 / 20  # seconds, as the camera's
 MIN_TURN = 0.2  # degrees worth rotating the map for, which takes twice the time to draw
 
-# The panel has three bands: the next maneuver, the map, the trip. Text is never over the map.
-# What to do starts on the left edge, distances end on the right edge, the car and the arrival are on the center line.
+# The map is behind everything and gets dark under the text: the next maneuver at the top, the trip at the bottom.
+# What to do and the arrival start on the left edge, distances end on the right edge, the car is on the center line.
 TOP_ROW, TOP_SIZE = 7, 36  # the arrow or the lanes, and the distance
 NAME_ROW, TEXT_SIZE = 44, 24
-MAP_TOP = 72
-TRIP_ROW = 200
-ARRIVAL_ROW = 173  # when the trip row is too narrow for it
+MAP_TOP = 72  # where the text ends
+ARRIVAL_ROW, ARRIVAL_SIZE, TRIP_ROW = 174, 30, 207  # with nothing to do
+NEAR_TRIP_ROW, NEAR_TRIP_SIZE = 198, 34  # near a maneuver, only the arrival and the time left
 CAR_ABOVE = 20  # the first row of the trip
 CAR_SIZE = 30
-# A map covers the panel from 1.02. It zooms in for a maneuver.
-FAR_ZOOM, NEAR_ZOOM = 1.04, 1.55  # of the model's map
-NEAR_ZOOM_SPEED = 20  # m/s, slower than this
+TEXT_SHADE, EDGE_SHADE = 0.76, 0.88  # how black the map is under the text that is next to it, and at the top and the bottom
+# A map covers the panel from 1.02. It zooms in on a maneuver, as far as that stays on it.
+FAR_ZOOM, NEAR_ZOOM = 1.04, 1.55
+MANEUVER_ROW = 92  # the highest a maneuver is
+TURN_AFTER, SPLIT_AFTER, WIDE_AFTER = 25, 100, 200  # meters of the route after it to show, where an exit takes longer to get away from the road
 WIDE_SPEED, WIDE_SPEED_HYSTERESIS = 22, 4  # m/s, faster than this the wide map is shown
-WIDE_ZOOM, WIDE_NEAR_ZOOM = 1.04, 1.55  # of the wide map
-WIDE_NEAR_SECONDS = 17  # to a maneuver
 NOW_DISTANCE = 25  # meters
 
 # An instruction is quiet until it matters: within this time or distance of the maneuver
@@ -165,17 +165,18 @@ def fit_lanes(lanes: tuple[Lane, ...], size: int, room: float) -> tuple[list[tup
     lanes = lanes[1:] if active[0] >= len(lanes) - 1 - active[-1] else lanes[:-1]
 
 
-def arrival_up(opened: float) -> float:
-  """Whether the arrival has its own row: it leaves the trip row before the others get near."""
-  return min(1.0, 3 * (1 - opened))
+def maneuver_zoom(distance: float, after: float, meters_per_pixel: float) -> float:
+  """Of a map, for a maneuver to be just under the text. It goes in slowly on the way there."""
+  room = NEAR_TRIP_ROW - CAR_ABOVE - MANEUVER_ROW
+  return min(max(room * meters_per_pixel / (distance + after), FAR_ZOOM), NEAR_ZOOM)
 
 
 def _shade(width: int, height: int, trip: float) -> np.ndarray:
-  """How black the map gets towards the edges of its band."""
+  """How black the map gets, for the text on it and towards the sides."""
   y, x = np.arange(height)[:, None], np.arange(width)[None]
-  band = np.interp(y, [MAP_TOP - 4, MAP_TOP + 18], [1, 0]) + np.interp(y, [trip - 20, trip - 2], [0, 1])
-  sides = np.interp(np.minimum(x, width - 1 - x), [0, 26], [1, 0]) ** 1.5
-  return np.ascontiguousarray(np.round(255 * (1 - (1 - np.minimum(band, 1)) * (1 - sides))), dtype=np.uint8)
+  band = np.interp(y, [0, MAP_TOP - 3, MAP_TOP + 18, trip - 18, trip, height], [EDGE_SHADE, TEXT_SHADE, 0, 0, TEXT_SHADE, EDGE_SHADE])
+  sides = np.interp(np.minimum(x, width - 1 - x), [0, 14], [1, 0]) ** 1.5
+  return np.ascontiguousarray(np.round(255 * (1 - (1 - band) * (1 - sides))), dtype=np.uint8)
 
 
 def _car_image(size: int) -> np.ndarray:
@@ -260,7 +261,6 @@ class NavigationPanel(Widget):
     dt = 1 / gui_app.target_fps
     self._map_alpha = FirstOrderFilter(0.0, 0.15, dt)
     self._zoom = FirstOrderFilter(math.log(FAR_ZOOM), 0.4, dt)  # its logarithm, for an even pace
-    self._zoomed = False
     self._wide = False
     self._attention = FirstOrderFilter(0.0, 0.25, dt)
     self._route_used = FirstOrderFilter(0.0, 0.1, dt)
@@ -275,7 +275,6 @@ class NavigationPanel(Widget):
     self._prompt_alpha = FirstOrderFilter(0.0, 0.1, dt)
     self._prompt_left = False
     self._arrival: datetime | None = None
-    self._trip_length = 0.0  # meters, to the next stop
     self._destination: dict | None = None
     self._had_route = False
     self.touched = False  # a tap opens the trip
@@ -303,7 +302,6 @@ class NavigationPanel(Widget):
     if ui_state.nav_destination != self._destination:
       self._destination = ui_state.nav_destination
       self._had_route = False
-      self._trip_length = 0.0
     if self.routing:
       self._update_instruction()
     else:
@@ -321,7 +319,6 @@ class NavigationPanel(Widget):
   def _update_instruction(self):
     self._had_route = True
     instruction = ui_state.sm['navInstruction']
-    self._trip_length = max(self._trip_length, instruction.distanceRemaining)
     distance = max(0.0, instruction.maneuverDistance)
     maneuver_id = (instruction.maneuverType, instruction.maneuverModifier, instruction.maneuverPrimaryText)
     if maneuver_id != self._maneuver_id or distance > self._distance + NEAR_DISTANCE:  # the next one can read the same
@@ -346,14 +343,13 @@ class NavigationPanel(Widget):
     return round(SLIM_WIDTH + (PANEL_WIDTH - SLIM_WIDTH) * self._opened.x)
 
   def _render(self, rect):
-    opened = min(max((rect.width - SLIM_WIDTH) / (PANEL_WIDTH - SLIM_WIDTH), 0.0), 1.0)
     attention = self._attention.x
     self._prompt_alpha.x = 0.0
     rl.begin_scissor_mode(int(rect.x), int(rect.y), int(rect.width), int(rect.height))
-    self._draw_map(rect, attention, opened)
+    self._draw_map(rect, attention)
     if self.routing:
       self._draw_maneuver(rect, attention)
-      self._draw_trip(rect, opened)
+      self._draw_trip(rect, attention)
     if (status := self._status()) is not None:
       self._draw_status(rect, *status)
     if (touched := self._touched.update(self.touched)) > 0.02:
@@ -366,17 +362,16 @@ class NavigationPanel(Widget):
     return self._map.view.meters_per_pixel if self._map.view is not None else model_map.METERS_PER_PIXEL
 
   def _update_zoom(self, attention: float) -> float:
-    """One zoom for each maneuver, held until it is done."""
+    """For the model's map. The wide one is further out."""
     v_ego = ui_state.sm['carState'].vEgo
     self._wide = self._wide_map.ready and (v_ego > WIDE_SPEED - WIDE_SPEED_HYSTERESIS * self._wide or not self._map.ready)
-    self._zoomed = attention > 0.5 and (self._zoomed or (self._distance < WIDE_NEAR_SECONDS * v_ego if self._wide else v_ego < NEAR_ZOOM_SPEED))
+    meters_per_pixel, after = self._meters_per_pixel, SPLIT_AFTER if self._maneuver[0] in ('exit', 'keep', 'merge') else TURN_AFTER
     if self._wide:
-      zoom = (WIDE_NEAR_ZOOM if self._zoomed else WIDE_ZOOM) * self._meters_per_pixel / WIDE_METERS_PER_PIXEL
-    else:
-      zoom = NEAR_ZOOM if self._zoomed else FAR_ZOOM
-    return math.exp(self._zoom.update(math.log(zoom)))
+      meters_per_pixel, after = WIDE_METERS_PER_PIXEL, WIDE_AFTER
+    zoom = maneuver_zoom(self._distance, after, meters_per_pixel) if attention > 0.5 else FAR_ZOOM
+    return math.exp(self._zoom.update(math.log(zoom * self._meters_per_pixel / meters_per_pixel)))
 
-  def _draw_map(self, rect: rl.Rectangle, attention: float, opened: float):
+  def _draw_map(self, rect: rl.Rectangle, attention: float):
     alpha = self._map_alpha.update(self.map_ready * (STATUS_MAP_ALPHA if self._status() is not None else 1.0))
     if self.map_ready or not self.routing:
       self._map_seen = rl.get_time()
@@ -385,14 +380,14 @@ class NavigationPanel(Widget):
       return
     if self._canvas.shape[1] != int(rect.width) or not 0 <= rl.get_time() - self._drawn_at < MAP_PERIOD - 1e-3:
       self._drawn_at = rl.get_time()
-      self._update_canvas(int(rect.width), int(rect.height), zoom, 0.72 + 0.28 * attention, opened)
+      self._update_canvas(int(rect.width), int(rect.height), zoom, attention)
     height, width = self._canvas.shape[:2]
     rl.cpu.target_raylib()
     rl.cpu.blit(self._canvas, width, height, 4 * width, False, rl.Rectangle(0, 0, width, height), rect, rl.Vector2(0, 0), 0.0,
                 rl.Color(255, 255, 255, round(255 * alpha)), False)
 
-  def _update_canvas(self, width: int, height: int, zoom: float, light: float, opened: float):
-    trip = TRIP_ROW - (TRIP_ROW - ARRIVAL_ROW) * arrival_up(opened) if self._arrival_text() else TRIP_ROW
+  def _update_canvas(self, width: int, height: int, zoom: float, attention: float):
+    light, trip = 0.72 + 0.28 * attention, ARRIVAL_ROW + (NEAR_TRIP_ROW - ARRIVAL_ROW) * attention
     car = (width / 2, trip - CAR_ABOVE)
     if self._shade_key != (key := (width, height, round(trip))):
       self._shade_key = key
@@ -522,37 +517,32 @@ class NavigationPanel(Widget):
     at = (self._arrival + timedelta(seconds=30)).astimezone(zone)
     return f'{at:%H:%M}' if ui_state.is_metric else f'{at:%I:%M %p}'.lstrip('0')
 
-  def _draw_trip(self, rect: rl.Rectangle, opened: float):
-    """What is left to the next stop, when the car gets there, and how many stops come after it."""
+  def _draw_trip(self, rect: rl.Rectangle, attention: float):
+    """When the car gets to the next stop and how long that takes. With nothing to do also how far it is, and how many stops come after it."""
     instruction = ui_state.sm['navInstruction']
-    x, right, bottom = rect.x + MARGIN, rect.x + rect.width - MARGIN, rect.y + rect.height
+    x, right = rect.x + MARGIN, rect.x + rect.width - MARGIN
     duration, distance = format_duration(max(0, instruction.timeRemaining)), format_distance(max(0, instruction.distanceRemaining))
     arrival = self._arrival_text()
-    wide_size, _ = fit_figures((duration, *([arrival] if arrival else []), distance), TEXT_SIZE, 18, PANEL_WIDTH - 2 * MARGIN)
-    slim_size, _ = fit_figures((duration, distance), TEXT_SIZE, 18, SLIM_WIDTH - 2 * MARGIN)
-    size = min(wide_size, slim_size)  # the same at every width
-    y = rect.y + TRIP_ROW + (TEXT_SIZE - size) * 0.8
-    left_width, right_width = text_parts(duration, size)[1], text_parts(distance, size)[1]
-    draw_figure(duration, x, y, size, SOFT)
-    draw_figure(distance, right - right_width, y, size, SOFT)
-    if arrival:  # goes down between them when there is room
-      width = text_parts(arrival, size)[1]
-      center = rect.x + (rect.width - width) / 2
-      between = min(max(center, x + left_width + 8), right - right_width - 8 - width)
-      up = arrival_up(opened)
-      draw_figure(arrival, between + (center - between) * up, y - (TRIP_ROW - ARRIVAL_ROW) * up, size, WHITE)
 
-    stops = min(ui_state.nav_stops_after, MAX_STOPS)  # as dots after the line to this one
-    for i in range(stops):
-      rl.draw_circle_v(rl.Vector2(right - 3 - 10 * i, bottom - 7), 3, SOFT)
-    right -= 10 * stops + (2 if stops else 0)
+    # one after the other, as they are in the same place. The large ones need the width
+    opened = (rect.width - SLIM_WIDTH) / (PANEL_WIDTH - SLIM_WIDTH)
+    if (alpha := min(2 * attention - 1, 4 * opened - 3)) > 0.02:
+      first = arrival or distance
+      size, widths = fit_figures((first, duration), NEAR_TRIP_SIZE, TEXT_SIZE, PANEL_WIDTH - 3 * MARGIN)
+      y = rect.y + NEAR_TRIP_ROW + (NEAR_TRIP_SIZE - size) * 0.8
+      draw_figure(first, x, y, size, with_alpha(WHITE, alpha))
+      draw_figure(duration, right - widths[1], y, size, with_alpha(WHITE, alpha))
 
-    # how far along
-    done = 1 - instruction.distanceRemaining / self._trip_length if self._trip_length > 0 else 0.0
-    line = rl.Rectangle(x, bottom - 9, right - x, 4)
-    rl.draw_rectangle_rounded(line, 1.0, 4, rl.Color(255, 255, 255, 45))
-    line.width = max(line.height, line.width * min(max(done, 0.0), 1.0))
-    rl.draw_rectangle_rounded(line, 1.0, 4, SOFT)
+    if (alpha := 1 - 2 * attention) > 0.02:
+      size, widths = fit_figures((duration, distance), TEXT_SIZE, 18, SLIM_WIDTH - 2 * MARGIN)
+      y = rect.y + TRIP_ROW + (TEXT_SIZE - size) * 0.8
+      draw_figure(duration, x, y, size, with_alpha(SOFT, alpha))
+      draw_figure(distance, right - widths[1], y, size, with_alpha(SOFT, alpha))
+      stops = min(ui_state.nav_stops_after, MAX_STOPS)
+      size, _ = fit_figures((arrival,), ARRIVAL_SIZE, 18, SLIM_WIDTH - 2 * MARGIN - 10 * stops)
+      draw_figure(arrival, x, rect.y + ARRIVAL_ROW + (ARRIVAL_SIZE - size) * 0.8, size, with_alpha(WHITE, alpha))
+      for i in range(stops):
+        rl.draw_circle_v(rl.Vector2(right - 3 - 10 * i, rect.y + ARRIVAL_ROW + ARRIVAL_SIZE / 2), 3, with_alpha(SOFT, alpha))
 
   def _status(self) -> tuple[str, str] | None:
     """What the panel is waiting on."""
@@ -566,7 +556,7 @@ class NavigationPanel(Widget):
     return None
 
   def _draw_status(self, rect: rl.Rectangle, title: str, detail: str):
-    y = rect.y + (MAP_TOP + TRIP_ROW) / 2 - (28 if title and detail else 14)
+    y = rect.y + (MAP_TOP + NEAR_TRIP_ROW) / 2 - (28 if title and detail else 14)
     for text, weight, max_size, color in ((title, FontWeight.BOLD, 32, WHITE), (detail, FontWeight.SEMI_BOLD, 22, QUIET)):
       if not text:
         continue
