@@ -7,9 +7,8 @@ from openpilot.system.ui.lib.application import gui_app
 from openpilot.selfdrive.ui.layouts.settings.common import restart_needed_callback
 from openpilot.selfdrive.ui.ui_state import ui_state
 from openpilot.selfdrive.ui.widgets.ssh_key import SshKeyFetcher
-from openpilot.selfdrive.ui.mici.layouts.settings.tss3_oracle import Tss3OracleBringupPage
+from openpilot.selfdrive.ui.mici.layouts.settings.tss3_oracle import Tss3OracleBringupPage, can_arm, has_oracle
 from openpilot.selfdrive.ui.tss3_oracle_runner import tool_available
-from openpilot.selfdrive.car.toyota_tss3_oracle_kit import tss3_fingerprints
 
 
 class AlphaLongConfirmPage(NavScroller):
@@ -184,14 +183,11 @@ class DeveloperLayoutMici(NavScroller):
       self._lat_maneuver_toggle.set_enabled(False)
       self._alpha_long_toggle.set_visible(False)
 
-    tss3 = ui_state.CP is not None and ui_state.CP.carFingerprint in tss3_fingerprints()
-    oracle_visible = not ui_state.is_release and tss3
+    oracle_visible = has_oracle()
     self._tss3_oracle_auto_toggle.set_visible(oracle_visible)
-    self._tss3_oracle_auto_toggle.set_enabled(
-      lambda: ui_state.is_offroad() and not ui_state.engaged and tool_available()
-    )
+    self._tss3_oracle_auto_toggle.set_enabled(lambda: can_arm() and tool_available())
     self._tss3_oracle_button.set_visible(oracle_visible)
-    self._tss3_oracle_button.set_enabled(lambda: ui_state.is_offroad() and not ui_state.engaged)
+    self._tss3_oracle_button.set_enabled(can_arm)
     self._tss3_oracle_button.set_value("ARM" if tool_available() else "KIT MISSING")
 
     # Refresh toggles from params to mirror external changes

@@ -13,6 +13,7 @@ from openpilot.system.ui.widgets.label import UnifiedLabel, gui_label
 from openpilot.system.ui.lib.application import gui_app, FontWeight, MousePos, TextAlignment, TextAlignmentVertical
 from openpilot.system.ui.lib.text_measure import fit_text, measure_text_cached
 from openpilot.selfdrive.navigation.destinations import stop_name
+from openpilot.selfdrive.ui.mici.layouts.settings.tss3_oracle import can_arm
 from openpilot.selfdrive.ui.mici.widgets.row import GREEN, icon_texture
 from openpilot.selfdrive.ui.ui_state import ui_state, ChestnutState
 from openpilot.common.version import RELEASE_BRANCHES
@@ -20,6 +21,7 @@ from openpilot.common.version import RELEASE_BRANCHES
 HEAD_BUTTON_FONT_SIZE = 40
 HOME_PADDING = 8
 ALERTS_ZONE_WIDTH = 180
+PILL_SPACING = 12
 
 # wake animation: (start, duration, slide distance) in seconds and px
 WAKE_TITLE = (0.0, 0.8, 44)
@@ -77,26 +79,25 @@ class AlertsPill(Widget):
                 alignment_vertical=TextAlignmentVertical.MIDDLE)
 
 
-class NavigationPill(Widget):
-  """Where to, or where the car is going. A tap opens navigation."""
+class Pill(Widget):
+  """An icon and a text, in the look of the alerts pill."""
   HEIGHT = 52
   ICON_WIDTH = 46
+  ICON_ONLY_WIDTH = 72
   PADDING = 18
   TOUCH_MARGIN = 16
 
-  def __init__(self):
+  def __init__(self, icon: str):
     super().__init__()
     self._bg_txt = gui_app.texture("icons_mici/alerts_pill.png", 104, self.HEIGHT)
-    self.set_visible(lambda: ui_state.navigation_enabled)
+    self._icon = icon
+    self._icon_color = rl.WHITE
+    self._text, self._font_size = "", 30
 
-  def place(self, left: float, right: float, y: float):
-    """As wide as the text, between left and right."""
-    self._text, self._font_size = fit_text(FontWeight.SEMI_BOLD, stop_name(ui_state.nav_destination) if ui_state.nav_destination is not None else "where to?",
-                                           30, 28, max(0, right - left - self.ICON_WIDTH - self.PADDING))
-    width = self.ICON_WIDTH + self.PADDING + measure_text_cached(gui_app.font(FontWeight.SEMI_BOLD), self._text, self._font_size).x
-    if right - left < 150:  # only the icon
-      self._text, width = "", 72
-    self.set_rect(rl.Rectangle(right - width, y, width, self.HEIGHT))
+  def _set_text(self, text: str, max_width: float) -> float:
+    """Returns the width of the pill."""
+    self._text, self._font_size = fit_text(FontWeight.SEMI_BOLD, text, 30, 28, max(0, max_width - self.ICON_WIDTH - self.PADDING))
+    return self.ICON_WIDTH + self.PADDING + measure_text_cached(gui_app.font(FontWeight.SEMI_BOLD), self._text, self._font_size).x
 
   def touched(self, mouse_pos: MousePos) -> bool:
     return self.is_visible and mouse_pos.y > self._rect.y - 2 * self.TOUCH_MARGIN and \
@@ -109,10 +110,39 @@ class NavigationPill(Widget):
       rl.draw_texture_pro(self._bg_txt, rl.Rectangle(source_x, 0, source_width, self.HEIGHT), rl.Rectangle(x, rect.y, width, self.HEIGHT),
                           rl.Vector2(0, 0), 0.0, rl.WHITE)
     icon_x = rect.x + (14 if self._text else (rect.width - 28) / 2)
-    rl.draw_texture_v(icon_texture('arrow', 28), rl.Vector2(icon_x, rect.y + 12), GREEN if ui_state.nav_destination is not None else rl.WHITE)
+    rl.draw_texture_v(icon_texture(self._icon, 28), rl.Vector2(icon_x, rect.y + 12), self._icon_color)
     size = measure_text_cached(gui_app.font(FontWeight.SEMI_BOLD), self._text, self._font_size)
     rl.draw_text_ex(gui_app.font(FontWeight.SEMI_BOLD), self._text, rl.Vector2(rect.x + self.ICON_WIDTH, rect.y + (rect.height - size.y) / 2),
                     self._font_size, 0, rl.Color(255, 255, 255, int(255 * 0.9)))
+
+
+class NavigationPill(Pill):
+  """Where to, or where the car is going. A tap opens navigation."""
+  def __init__(self):
+    super().__init__('arrow')
+    self.set_visible(lambda: ui_state.navigation_enabled)
+
+  def place(self, left: float, right: float, y: float):
+    """As wide as the text, between left and right."""
+    going = ui_state.nav_destination is not None
+    self._icon_color = GREEN if going else rl.WHITE
+    width = self._set_text(stop_name(ui_state.nav_destination) if going else "where to?", right - left)
+    if right - left < 150:  # only the icon
+      self._text, width = "", self.ICON_ONLY_WIDTH
+    self.set_rect(rl.Rectangle(right - width, y, width, self.HEIGHT))
+
+
+class ArmPill(Pill):
+  """Loads the signer of a TSS3 car at its next start."""
+  def __init__(self):
+    super().__init__('key')
+    self.set_visible(can_arm)
+
+  def place(self, left: float, right: float, y: float):
+    width = self._set_text("arm", ALERTS_ZONE_WIDTH)
+    if width > right - left:  # only the icon
+      self._text, width = "", self.ICON_ONLY_WIDTH
+    self.set_rect(rl.Rectangle(left, y, width, self.HEIGHT))
 
 
 class NetworkIcon(Widget):
@@ -185,7 +215,9 @@ class MiciHomeLayout(Widget):
 
     self._alerts_pill = AlertsPill()
     self._navigation_pill = NavigationPill()
+    self._arm_pill = ArmPill()
     self._on_navigation_click: Callable | None = None
+    self._on_arm_click: Callable | None = None
 
     self._status_bar_layout = HBoxLayout([
       IconWidget("icons_mici/settings.png", (48, 48), opacity=0.9),
@@ -225,9 +257,10 @@ class MiciHomeLayout(Widget):
   def set_callbacks(self, on_settings: Callable | None = None, on_alerts: Callable | None = None,
                     alert_count_callback: Callable[[], int] | None = None,
                     alert_icon_callback: Callable[[], rl.Texture | None] | None = None,
-                    on_navigation: Callable | None = None):
+                    on_navigation: Callable | None = None, on_arm: Callable | None = None):
     self._on_settings_click = on_settings
     self._on_navigation_click = on_navigation
+    self._on_arm_click = on_arm
     self._on_alerts_click = on_alerts
     self._alert_count_callback = alert_count_callback
     self._alerts_pill.set_alert_count_callback(alert_count_callback, alert_icon_callback)
@@ -235,6 +268,8 @@ class MiciHomeLayout(Widget):
   def _handle_mouse_release(self, mouse_pos: MousePos):
     if self._on_navigation_click and self._navigation_pill.touched(mouse_pos):
       self._on_navigation_click()
+    elif self._on_arm_click and self._arm_pill.touched(mouse_pos):
+      self._on_arm_click()
     elif mouse_pos.x - self.rect.x > self.rect.width - ALERTS_ZONE_WIDTH:
       if self._on_alerts_click and self._alert_count_callback and self._alert_count_callback() > 0:
         self._on_alerts_click()
@@ -326,13 +361,20 @@ class MiciHomeLayout(Widget):
 
     icons_right = max(w.rect.x + w.rect.width for w in self._status_bar_layout.widgets if w.is_visible)
     alerts = self._alert_count_callback() if self._alert_count_callback else 0
-    self._navigation_pill.place(icons_right + 14, self._alerts_pill.rect.x - 12 if alerts else self.rect.x + self.rect.width - HOME_PADDING,
-                                self._alerts_pill.rect.y)
+    left, right, y = icons_right + 14, self.rect.x + self.rect.width - HOME_PADDING, self._alerts_pill.rect.y
+    if alerts:
+      right = self._alerts_pill.rect.x - PILL_SPACING
+    if self._arm_pill.is_visible:  # always right after the icons, and the other two keep their places
+      self._arm_pill.place(left, right - (Pill.ICON_ONLY_WIDTH + PILL_SPACING if self._navigation_pill.is_visible else 0), y)
+      left = self._arm_pill.rect.x + self._arm_pill.rect.width + PILL_SPACING
+    self._arm_pill.render()
+    self._navigation_pill.place(left, right, y)
     self._navigation_pill.render()
 
     # status icons fade in one after another, alerts pill last
     if self._wake_start is not None:
-      icons = [w.rect for w in self._status_bar_layout.widgets if w.is_visible] + [self._navigation_pill.rect, self._alerts_pill.rect]
+      icons = [w.rect for w in self._status_bar_layout.widgets if w.is_visible]
+      icons += [w.rect for w in (self._arm_pill, self._navigation_pill, self._alerts_pill) if w.is_visible]
       for i, rect in enumerate(icons):
         self._fade_in(rect, self._wake_progress(WAKE_ICONS_START + i * WAKE_ICON_STAGGER, WAKE_ICON_DURATION))
       if self._wake_progress(WAKE_ICONS_START + len(icons) * WAKE_ICON_STAGGER, WAKE_ICON_DURATION) >= 1.0:

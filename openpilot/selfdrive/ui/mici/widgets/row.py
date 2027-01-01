@@ -63,6 +63,8 @@ def icon_texture(name: str, size: int) -> rl.Texture:
     lines = {
       'search': [np.column_stack((16 + 10.5 * np.sin(angle), 16 - 10.5 * np.cos(angle))), np.array([(24, 24), (35, 35)])],
       'star_outline': [_star(15.5)],
+      'key': [np.column_stack((11 + 7.5 * np.sin(angle), 20 - 7.5 * np.cos(angle))), np.array([(18.5, 20), (35, 20), (35, 27)]),
+              np.array([(28, 20), (28, 26)])],
       'undo': [np.array([(15, 6), (6, 15), (15, 24)]), np.array([(7, 15), (24, 15), (30, 17), (33, 22), (33, 26), (30, 31), (24, 33), (16, 33)])],
     }[name]
     for line in lines:

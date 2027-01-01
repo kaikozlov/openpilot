@@ -1,6 +1,7 @@
 from __future__ import annotations
 
-from openpilot.selfdrive.ui.ui_state import device
+from openpilot.selfdrive.car.toyota_tss3_oracle_kit import tss3_fingerprints
+from openpilot.selfdrive.ui.ui_state import device, ui_state
 from openpilot.selfdrive.ui.mici.widgets.button import BigButton, GreyBigButton
 from openpilot.selfdrive.ui.tss3_oracle_runner import STAGE_LABELS, Tss3OracleRunner
 from openpilot.system.ui.widgets.scroller import NavScroller
@@ -10,6 +11,14 @@ _oracle_bringup_active = False
 
 def oracle_bringup_active() -> bool:
   return _oracle_bringup_active
+
+
+def has_oracle() -> bool:
+  return not ui_state.is_release and ui_state.CP is not None and ui_state.CP.carFingerprint in tss3_fingerprints()
+
+
+def can_arm() -> bool:
+  return has_oracle() and ui_state.is_offroad() and not ui_state.engaged
 
 
 class Tss3OracleBringupPage(NavScroller):

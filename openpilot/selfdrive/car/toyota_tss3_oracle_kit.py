@@ -2,11 +2,13 @@ from __future__ import annotations
 
 import json
 import os
+from functools import cache
 from pathlib import Path
 
 from opendbc.car.toyota.values import CAR, ToyotaFlags
 
 
+@cache
 def tss3_fingerprints() -> frozenset[str]:
   """Every Toyota platform OpenDBC currently marks as TSS3."""
   return frozenset(platform.value for platform in CAR if platform.config.flags & ToyotaFlags.TSS3)
