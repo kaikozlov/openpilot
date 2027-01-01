@@ -2458,6 +2458,8 @@ struct NavInstruction {
 
   allManeuvers @12 :List(Maneuver);
 
+  timeZone @13 :Text;  # IANA name, at the destination
+
   struct Lane {
     directions @0 :List(Direction);
     active @1 :Bool;

@@ -30,6 +30,37 @@ STOP_LEAVE_DISTANCE = 250.0  # meters from the destination, driving on from ther
 STOP_TIME = 30.0  # seconds standing still at the destination, longer than at most lights
 
 
+def lane_direction(name: str) -> str:
+  """Mapbox's 'slight right' as a cereal direction."""
+  side = 'left' if 'left' in name or name == 'uturn' else 'right' if 'right' in name else ''
+  return f'slight{side.capitalize()}' if 'slight' in name and side else side or ('straight' if name == 'straight' else 'none')
+
+
+def get_lanes(banner: dict) -> list[dict]:
+  """Where the lanes before a maneuver go, from left to right, and the ones to be in."""
+  way = lane_direction(banner['primary'].get('modifier') or '')
+  lanes = []
+  for lane in (banner.get('sub') or {}).get('components') or []:
+    if lane.get('type') != 'lane':
+      continue
+    directions = list(dict.fromkeys(lane_direction(name) for name in lane.get('directions') or []))
+    active = bool(lane.get('active'))
+    follow = []
+    if active:  # which of its directions to follow is only given for routes without traffic
+      given = lane_direction(lane.get('active_direction') or '')
+      follow = [d for d in directions if d == given] or [d for d in directions if d == way] or \
+               [d for d in directions if d.removeprefix('slight').lower() == way.removeprefix('slight').lower()] or \
+               (directions if len(directions) == 1 else [])
+    lanes.append({'directions': directions, 'active': active, 'activeDirection': follow[0] if follow else 'none'})
+  return lanes
+
+
+def get_time_zone(response: dict) -> str:
+  """At the destination, '' if it is not known."""
+  waypoints = response.get('waypoints') or response['routes'][0].get('waypoints') or [{}]
+  return (waypoints[-1].get('time_zone') or {}).get('identifier') or ''
+
+
 def set_speed_limits(steps: list[dict], maxspeed: list[dict]):
   """Add the limit in m/s from each coordinate of each step to the next, 0 if it is not known. They come for the whole leg."""
   first = 0
@@ -53,6 +84,8 @@ def set_banner(instruction, banners, distance_to_maneuver, exits=''):
   instruction.maneuverModifier = primary.get('modifier') or ''
   if banner.get('secondary') is not None:
     instruction.maneuverSecondaryText = banner['secondary']['text']
+  if lanes := get_lanes(banner):
+    instruction.lanes = lanes
 
 
 class RouteEngine:
@@ -72,6 +105,7 @@ class RouteEngine:
     self.nav_destination = None
     self.step_idx = None
     self.route = None
+    self.time_zone = ''  # at the destination
     self.route_geometry = None  # an (n, 2) array of (longitude, latitude) per step
     self.tracker: RouteTracker | None = None
     self.step_start_distances: np.ndarray | None = None
@@ -88,8 +122,9 @@ class RouteEngine:
     self.stopped_since: float | None = None  # at the destination
     self.stopped_at = None  # the destination the car stood at
 
-  def set_route(self, steps: list[dict]):
+  def set_route(self, steps: list[dict], time_zone: str = ''):
     self.route = steps
+    self.time_zone = time_zone
     self.route_geometry = [np.array(step['geometry']['coordinates'], dtype=np.float64).reshape((-1, 2)) for step in self.route]
     self.step_idx = 0
     self.tracker = None
@@ -225,14 +260,15 @@ class RouteEngine:
         cloudlog.event("API request failed", status_code=resp.status_code, text=resp.text, error=True)
       resp.raise_for_status()
 
-      leg = resp.json()['routes'][0]['legs'][0]
+      response = resp.json()
+      leg = response['routes'][0]['legs'][0]
       steps = leg['steps']
       set_speed_limits(steps, (leg.get('annotation') or {}).get('maxspeed') or [])
-      self.set_route(steps)
+      self.set_route(steps, get_time_zone(response))
       self.nav_destination = destination
       self.lost = False
       self.off_route_since = None
-      self.store_route(destination, steps)
+      self.store_route(destination)
     except (requests.exceptions.RequestException, ValueError, LookupError):
       # there are long stretches without service: hold on to the route to this destination, for when the car is back on it
       cloudlog.exception("failed to get route")
@@ -248,12 +284,12 @@ class RouteEngine:
   def stored_route(self):
     return navigation_path() / 'route.json'
 
-  def store_route(self, destination, steps: list[dict]):
+  def store_route(self, destination):
     """For a car that turns on again without service."""
     try:
       self.stored_route.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
       with atomic_write(str(self.stored_route), overwrite=True) as f:
-        json.dump({'destination': destination, 'steps': steps}, f)
+        json.dump({'destination': destination, 'steps': self.route, 'time_zone': self.time_zone}, f)
     except OSError:
       cloudlog.exception("failed to store route")
 
@@ -263,7 +299,7 @@ class RouteEngine:
       stored = json.loads(self.stored_route.read_text())
       if tuple(stored['destination']) != destination or not (max_age == np.inf or 0 <= age < max_age):
         return False
-      self.set_route(stored['steps'])
+      self.set_route(stored['steps'], stored.get('time_zone') or '')
       self.nav_destination = destination
       self.lost = True  # until the car is on it
       return True
@@ -311,6 +347,7 @@ class RouteEngine:
       banner_step = self.route[max(self.step_idx - 1, 0)]
 
     # Current instruction
+    msg.navInstruction.timeZone = self.time_zone
     msg.navInstruction.maneuverDistance = distance_to_maneuver_along_geometry
     following = self.route[self.step_idx + 1] if self.step_idx + 1 < len(self.route) else {}
     set_banner(msg.navInstruction, banner_step['bannerInstructions'], distance_to_maneuver_along_geometry, following.get('exits') or '')
@@ -344,6 +381,7 @@ class RouteEngine:
 
   def clear_route(self):
     self.route = None
+    self.time_zone = ''
     self.route_geometry = None
     self.step_idx = None
     self.nav_destination = None

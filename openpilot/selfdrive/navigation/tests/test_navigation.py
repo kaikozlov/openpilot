@@ -368,6 +368,46 @@ class TestRouteEngine(NavdCase):
       set_banner(instruction, banners, distance)
       self.assertEqual((instruction.maneuverPrimaryText, instruction.maneuverSecondaryText, instruction.showFull), expected)
 
+  def test_lanes(self):
+    lane = lambda directions, active=False, **extra: {'type': 'lane', 'text': '', 'directions': directions, 'active': active, **extra}  # noqa: E731
+    for modifier, lanes, expected in [
+      ('slight right', [lane(['straight']), lane(['straight', 'slight right'], True), lane(['slight right'], True)],
+       [(['straight'], False, 'none'), (['straight', 'slightRight'], True, 'slightRight'), (['slightRight'], True, 'slightRight')]),
+      ('left', [lane(['uturn', 'left'], True), lane(['left', 'straight'], True, active_direction='straight')],  # the service knows best
+       [(['left'], True, 'left'), (['left', 'straight'], True, 'straight')]),
+      ('slight left', [lane(['left', 'right'], True), lane(['straight', 'right'], True), lane(['straight'], True), lane([], True)],
+       [(['left', 'right'], True, 'left'), (['straight', 'right'], True, 'none'), (['straight'], True, 'straight'), ([], True, 'none')]),
+      ('sharp right', [lane(['sharp right'], True), lane(['new'])], [(['right'], True, 'right'), (['none'], False, 'none')]),
+    ]:
+      with self.subTest(modifier=modifier):
+        instruction = messaging.new_message('navInstruction').navInstruction
+        banner = {'distanceAlongGeometry': 100, 'primary': {'text': '', 'modifier': modifier}, 'sub': {'text': '', 'components': [{'type': 'text'}, *lanes]}}
+        set_banner(instruction, [banner], 50)
+        found = [(lane['directions'], lane['active'], lane['activeDirection']) for lane in instruction.to_dict()['lanes']]
+        self.assertEqual(found, expected)
+    for sub in (None, {'text': 'Then left', 'components': [{'type': 'text', 'text': 'Then left'}]}):
+      instruction = messaging.new_message('navInstruction').navInstruction
+      set_banner(instruction, [{'distanceAlongGeometry': 100, 'primary': {'text': ''}, 'sub': sub}], 50)
+      self.assertEqual(len(instruction.lanes), 0)
+
+  def test_time_zone(self):
+    response = self.response.json.return_value
+    self.load_route()
+    self.engine.send_instruction()
+    self.assertEqual(self.last_message('navInstruction').navInstruction.timeZone, '')
+    response['waypoints'] = [{'time_zone': {'identifier': 'America/Chicago'}}, {'time_zone': {'identifier': 'America/Los_Angeles', 'offset': '-08:00'}}]
+    self.load_route()
+    self.engine.send_instruction()
+    self.assertEqual(self.last_message('navInstruction').navInstruction.timeZone, 'America/Los_Angeles')
+    self.engine.clear_route()
+    self.assertTrue(self.engine.restore_route((0.002, 0)))
+    self.assertEqual(self.engine.time_zone, 'America/Los_Angeles')
+    stored = json.loads((self.stored / 'route.json').read_text())
+    del stored['time_zone']  # from before it was known
+    (self.stored / 'route.json').write_text(json.dumps(stored))
+    self.assertTrue(self.engine.restore_route((0.002, 0)))
+    self.assertEqual(self.engine.time_zone, '')
+
   def test_exit_number(self):
     components = [{'type': 'exit', 'text': 'Exit'}, {'type': 'exit-number', 'text': '14A'}]
     for text, extra, exits, expected in [('CA 75 South', {}, '', 'CA 75 South'), ('CA 75 South', {}, '14A;14B', 'Exit 14A: CA 75 South'),

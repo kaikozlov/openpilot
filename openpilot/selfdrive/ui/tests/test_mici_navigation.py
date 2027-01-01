@@ -1,5 +1,6 @@
+from datetime import UTC, datetime
 from types import SimpleNamespace
-from unittest.mock import patch
+from unittest.mock import MagicMock, patch
 
 from openpilot.common.test import OpenpilotTestCase
 
@@ -28,3 +29,84 @@ class TestMiciNavigation(OpenpilotTestCase):
                                      ('arrive', '', ('arrive', 0)), ('', '', STRAIGHT)]:
       self.assertEqual(get_maneuver(kind, modifier), maneuver)
       self.assertTrue(_alpha(*maneuver, 42).any())
+
+  def test_lanes(self):
+    from openpilot.cereal import messaging
+    from openpilot.selfdrive.ui.mici.onroad.maneuver_icon import _lane_alpha
+    from openpilot.selfdrive.ui.mici.onroad.navigation import MAX_LANES, NavigationPanel
+    instruction = messaging.new_message('navInstruction').navInstruction
+    instruction.lanes = [{'directions': ['left', 'straight']}, {'directions': ['straight', 'slightRight'], 'active': True, 'activeDirection': 'slightRight'},
+                         {'directions': ['right'], 'active': True}]
+    lanes = NavigationPanel._get_lanes(instruction.as_reader())
+    self.assertEqual(lanes, [(('left', 'straight'), None), (('straight', 'slightRight'), 'slightRight'), (('right',), '')])
+    instruction.lanes = [{'directions': ['straight'], 'active': i == 10} for i in range(12)]  # the ones around the one to be in
+    lanes = NavigationPanel._get_lanes(instruction.as_reader())
+    self.assertEqual((len(lanes), lanes[6][1]), (MAX_LANES, ''))
+
+    for a, b in [('left', 'right'), ('slightLeft', 'slightRight')]:
+      difference = abs(_lane_alpha((a,), 40).astype(int) - _lane_alpha((b,), 40)[:, ::-1])
+      self.assertLess(difference.mean(), 1)
+    self.assertTrue(_lane_alpha(('none',), 30).any())
+
+  def _panel(self, navigation):
+    sm = MagicMock()
+    sm.valid = sm.alive = {'navInstruction': True}
+    instruction = SimpleNamespace(maneuverType='turn', maneuverModifier='right', maneuverPrimaryText='A St', maneuverDistance=5000.0, distanceRemaining=9000.0,
+                                  timeRemaining=600.0, lanes=[], timeZone='America/Chicago')
+    car = SimpleNamespace(vEgo=30.0)
+    sm.__getitem__.side_effect = {'navInstruction': instruction, 'carState': car}.get
+    for name, value in (('ui_state', SimpleNamespace(sm=sm, is_metric=False, nav_destination={}, nav_stops_after=0)), ('latest_gps_source', lambda _: 'gps'),
+                        ('system_time_valid', lambda: True)):
+      patcher = patch.object(navigation, name, value)
+      patcher.start()
+      self.addCleanup(patcher.stop)
+    with patch.object(navigation.gui_app, 'font'):
+      return navigation.NavigationPanel(), instruction, car
+
+  def test_width(self):
+    from openpilot.selfdrive.ui.mici.onroad import navigation
+    panel, instruction, car = self._panel(navigation)
+
+    def width(distance: float, speed: float) -> int:
+      instruction.maneuverDistance, car.vEgo = distance, speed
+      for _ in range(120):
+        panel._update_state()
+      return panel.width
+
+    self.assertEqual(panel.width, navigation.PANEL_WIDTH)
+    self.assertEqual(width(5000, 30), navigation.SLIM_WIDTH)
+    self.assertEqual(width(1500, 30), navigation.SLIM_WIDTH)
+    self.assertEqual(width(1300, 30), navigation.PANEL_WIDTH)
+    self.assertEqual(width(900, 15), navigation.PANEL_WIDTH)
+    instruction.maneuverPrimaryText = 'B St'  # the next one is soon
+    self.assertEqual(width(800, 15), navigation.PANEL_WIDTH)
+    self.assertEqual(width(1100, 15), navigation.SLIM_WIDTH)
+    instruction.maneuverPrimaryText, instruction.maneuverModifier = 'C St', 'straight'  # nothing to do
+    self.assertEqual(width(100, 15), navigation.SLIM_WIDTH)
+    with patch.object(navigation, 'latest_gps_source', lambda _: None):  # has something to say
+      self.assertEqual(width(100, 15), navigation.PANEL_WIDTH)
+
+  def test_arrival(self):
+    from openpilot.selfdrive.ui.mici.onroad import navigation
+    panel, instruction, _ = self._panel(navigation)
+
+    def arrival(hour: int, minute: int, second: int = 0) -> str:
+      with patch.object(navigation, 'datetime') as clock:
+        clock.now.return_value = datetime(2027, 1, 1, hour, minute, second, tzinfo=UTC)
+        panel._update_state()
+      return panel._arrival_text()
+
+    self.assertEqual(arrival(1, 0), '7:10 PM')
+    self.assertEqual(arrival(1, 0, 40), '7:10 PM')  # a minute later for a moment is not
+    self.assertEqual(arrival(1, 1), '7:11 PM')
+    self.assertEqual(arrival(6, 0), '12:10 AM')
+    instruction.timeZone = 'America/Los_Angeles'
+    self.assertEqual(arrival(1, 1), '5:11 PM')
+    navigation.ui_state.is_metric = True
+    self.assertEqual(arrival(1, 1), '17:11')
+    for zone in ('', 'Not/A zone', '../etc'):
+      instruction.timeZone = zone
+      self.assertEqual(arrival(1, 1), '')
+    instruction.timeZone = 'America/Chicago'
+    with patch.object(navigation, 'system_time_valid', lambda: False):
+      self.assertEqual(arrival(1, 1), '')

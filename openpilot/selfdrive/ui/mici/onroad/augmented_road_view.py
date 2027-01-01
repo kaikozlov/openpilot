@@ -13,7 +13,7 @@ from openpilot.selfdrive.ui.mici.onroad.status import StatusFade
 from openpilot.selfdrive.ui.mici.onroad.hud_renderer import HudRenderer
 from openpilot.selfdrive.ui.mici.onroad.long_indicator import LongIndicator
 from openpilot.selfdrive.ui.mici.onroad.model_renderer import ModelRenderer
-from openpilot.selfdrive.ui.mici.onroad.navigation import NavigationPanel, PANEL_WIDTH
+from openpilot.selfdrive.ui.mici.onroad.navigation import NavigationPanel
 from openpilot.selfdrive.ui.mici.onroad.confidence_ball import ConfidenceBall
 from openpilot.selfdrive.ui.mici.onroad.cameraview import CameraView
 from openpilot.system.ui.lib.application import FontWeight, gui_app, MousePos, MouseEvent, TextAlignment, TextAlignmentVertical
@@ -30,6 +30,7 @@ NARROW_ROAD_CAM = VisionStreamType.VISION_STREAM_NARROW_ROAD
 WIDE_CAM = VisionStreamType.VISION_STREAM_WIDE_ROAD
 VisualAlert = car.CarControl.HUDControl.VisualAlert
 DM_ALERTS = ('driverDistracted2', 'driverDistracted3')
+LANE_CHANGE_ALERTS = ('preLaneChangeLeft', 'preLaneChangeRight', 'laneChange')
 UNCOLORED_ALERTS = ('brakeHold', 'resumeRequired', 'laneChangeBlocked', 'driverUnresponsive1', 'driverUnresponsive2', 'driverUnresponsive3')
 DEFAULT_DEVICE_CAMERA = DEVICE_CAMERAS["tici", "ar0231"]
 
@@ -224,7 +225,7 @@ class AugmentedRoadView(CameraView):
   def _handle_mouse_release(self, mouse_pos: MousePos):
     # Don't trigger click callback if bookmark was triggered
     if not self._bookmark_icon.interacting():
-      if self._show_navigation and self._navigation_callback is not None and mouse_pos.x > self._rect.x + self._rect.width - PANEL_WIDTH:
+      if self._show_navigation and self._navigation_callback is not None and mouse_pos.x > self._content_rect.x + self._content_rect.width:
         self._navigation_callback()
         return
       super()._handle_mouse_release(mouse_pos)
@@ -246,15 +247,17 @@ class AugmentedRoadView(CameraView):
     self._update_calibration()
 
     alert_to_render, not_animating_out = self._alert_renderer.will_render()
-    show_navigation = ui_state.navigation_enabled and ui_state.nav_destination_set and alert_to_render is None
+    navigating = ui_state.navigation_enabled and ui_state.nav_destination_set
+    show_navigation = navigating and alert_to_render is None
     self._show_navigation = show_navigation
 
     # Create inner content area with border padding. Without navigation, the black side panel is on the left
     side_panel = 0 if show_navigation else SIDE_PANEL_WIDTH
+    navigation_width = self._navigation.width
     self._content_rect = rl.Rectangle(
       self.rect.x + side_panel,
       self.rect.y,
-      self.rect.width - (PANEL_WIDTH if show_navigation else SIDE_PANEL_WIDTH),
+      self.rect.width - (navigation_width if show_navigation else SIDE_PANEL_WIDTH),
       self.rect.height,
     )
 
@@ -304,7 +307,9 @@ class AugmentedRoadView(CameraView):
     if show_navigation:
       self._navigation.touched = self.is_pressed and not self._bookmark_icon.interacting() and \
                                  gui_app.last_mouse_event.pos.x > self._content_rect.x + self._content_rect.width
-      self._navigation.render(rl.Rectangle(self._content_rect.x + self._content_rect.width, self.rect.y, PANEL_WIDTH, self.rect.height))
+      self._navigation.render(rl.Rectangle(self._content_rect.x + self._content_rect.width, self.rect.y, navigation_width, self.rect.height))
+    elif navigating and alert_to_render is not None and alert_to_render.alert_type.split('/')[0] in LANE_CHANGE_ALERTS:
+      self._navigation.render_prompt(self._content_rect, showing)
 
     self._bookmark_icon.render(self.rect)
 

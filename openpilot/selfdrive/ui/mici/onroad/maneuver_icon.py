@@ -66,6 +66,13 @@ def _lines(group: str, side: int) -> tuple[Line, Line]:
   return [(20, 36), (20, 5)], []
 
 
+def _strokes(way: Line) -> list[Line]:
+  """An arrow: the line and its head."""
+  (x, y), (px, py) = way[-1], way[-2]
+  angle = math.atan2(y - py, x - px)
+  return [way, *([(x, y), (x - HEAD * math.cos(angle + turn * math.pi / 4), y - HEAD * math.sin(angle + turn * math.pi / 4))] for turn in (-1, 1))]
+
+
 @cache
 def _alpha(group: str, side: int, size: int) -> np.ndarray:
   image, faint = (np.zeros((size, size), dtype=np.uint8) for _ in range(2))
@@ -83,14 +90,38 @@ def _alpha(group: str, side: int, size: int) -> np.ndarray:
     return image
 
   way, road = _lines(group, side)
-  stroke(image, way)
-  (x, y), (px, py) = way[-1], way[-2]
-  angle = math.atan2(y - py, x - px)
-  for turn in (-1, 1):
-    stroke(image, [(x, y), (x - HEAD * math.cos(angle + turn * math.pi / 4), y - HEAD * math.sin(angle + turn * math.pi / 4))])
+  for line in _strokes(way):
+    stroke(image, line)
   if road:
     stroke(faint, road)
   return np.maximum(image, (faint * FAINT).astype(np.uint8))
+
+
+# the directions of a lane share the line they start on, to draw them over each other
+LANE_LINES: dict[str, Line] = {
+  'straight': [(20, 37), (20, 5)],
+  'right': [(20, 37), (20, 24), *_curve((20, 24), (20, 16), (27, 16)), (35, 16)],
+  'slightRight': [(20, 37), (20, 26), *_curve((20, 26), (20, 21), (23, 18)), (33, 7)],
+}
+
+
+@cache
+def _lane_alpha(directions: tuple[str, ...], size: int) -> np.ndarray:
+  image = np.zeros((size, size), dtype=np.uint8)
+  scale = size / GRID
+  for direction in directions:
+    left = direction.lower().endswith('left')
+    way = LANE_LINES.get(direction.replace('Left', 'Right').replace('left', 'right'), LANE_LINES['straight'])
+    for line in _strokes(way):
+      points = np.array([(GRID - x if left else x, y) for x, y in line]) * scale
+      draw_segments(image, points[:-1], points[1:], STROKE * scale / 2, 255)
+  return image
+
+
+@cache
+def lane_texture(directions: tuple[str, ...], size: int) -> rl.Texture:
+  """The arrows of a lane, for cereal's directions."""
+  return alpha_texture(_lane_alpha(directions, round(size * gui_app._scale)), size)
 
 
 @cache
