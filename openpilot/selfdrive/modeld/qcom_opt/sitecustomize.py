@@ -1100,6 +1100,8 @@ if os.environ.get("OPENPILOT_QCOM_OPT") == "1":
       w_uav: list[tuple[Any, int, int] | None] = []
       w_glob: list[tuple[Any, int, int] | None] = []
       reads: list[tuple[Any, int, int] | None] = []
+      # waited for but not flushed: a texture read can still get what its cache held before the write
+      unflushed: list[tuple[Any, int, int] | None] = []
       inited_nir: bool | None = None
       border_set = False
       out: list[Any] = []
@@ -1109,6 +1111,7 @@ if os.environ.get("OPENPILOT_QCOM_OPT") == "1":
         w_uav.clear()
         w_glob.clear()
         reads.clear()
+        unflushed.clear()
         inited_nir = None
         border_set = False
 
@@ -1137,7 +1140,7 @@ if os.environ.get("OPENPILOT_QCOM_OPT") == "1":
             if data.pvtmem:
               w_ivs.append(_PVTMEM)
 
-            raw_uav = _dt_overlaps(r_ivs, w_uav)
+            raw_uav = _dt_overlaps(r_ivs, w_uav) or _dt_overlaps(r_ivs, unflushed)
             raw_glob = _dt_overlaps(r_ivs, w_glob)
             waw_uav = _dt_overlaps(w_ivs, w_uav)
             waw_glob = _dt_overlaps(w_ivs, w_glob)
@@ -1179,10 +1182,12 @@ if os.environ.get("OPENPILOT_QCOM_OPT") == "1":
               if opcode == ops_qcom.mesa.CP_WAIT_FOR_IDLE:
                 if not _need_wfi:
                   return []
+                unflushed.extend(w_uav + w_glob)
                 w_uav.clear()
                 w_glob.clear()
                 reads.clear()
                 if _need_flush:
+                  unflushed.clear()
                   return _orig_qcf(ctx) + _orig_pkt7(ops_qcom.mesa.CP_WAIT_FOR_IDLE)
                 return _orig_pkt7(ops_qcom.mesa.CP_WAIT_FOR_IDLE)
               return _orig_pkt7(opcode, *vals)
@@ -1246,6 +1251,7 @@ if os.environ.get("OPENPILOT_QCOM_OPT") == "1":
       q._dt_w_uav = []
       q._dt_w_glob = []
       q._dt_reads = []
+      q._dt_unflushed = []  # waited for but not flushed: a texture read can still get what its cache held before the write
       q._dt_inited_nir = None
       q._dt_border_set = False
 
@@ -1295,7 +1301,7 @@ if os.environ.get("OPENPILOT_QCOM_OPT") == "1":
         if data.pvtmem:
           w_ivs.append(_PVTMEM)
 
-        raw_uav = _dt_overlaps(r_ivs, self._dt_w_uav)
+        raw_uav = _dt_overlaps(r_ivs, self._dt_w_uav) or _dt_overlaps(r_ivs, self._dt_unflushed)
         raw_glob = _dt_overlaps(r_ivs, self._dt_w_glob)
         waw_uav = _dt_overlaps(w_ivs, self._dt_w_uav)
         waw_glob = _dt_overlaps(w_ivs, self._dt_w_glob)
@@ -1329,8 +1335,10 @@ if os.environ.get("OPENPILOT_QCOM_OPT") == "1":
               dummy = ops_qcom.UOp.extern((0x1000,), ops_qcom.dtypes.uint8, self.devs[0], "dummy")
               orig_cmd(ops_qcom.mesa.CP_EVENT_WRITE, ops_qcom.mesa.CACHE_FLUSH_TS, dummy.getaddr(self.devs), 0)
               orig_cmd(ops_qcom.mesa.CP_WAIT_FOR_IDLE)
+              self._dt_unflushed.clear()
             else:
               orig_cmd(ops_qcom.mesa.CP_WAIT_FOR_IDLE)
+              self._dt_unflushed.extend(self._dt_w_uav + self._dt_w_glob)
             self._dt_w_uav.clear()
             self._dt_w_glob.clear()
             self._dt_reads.clear()
