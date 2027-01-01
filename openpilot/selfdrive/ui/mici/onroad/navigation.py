@@ -19,7 +19,7 @@ from openpilot.selfdrive.navigation.helpers import latest_gps_source
 from openpilot.selfdrive.navigation.map_view import MapView, map_view
 from openpilot.selfdrive.navigation.renderer import EGO, SIZE
 from openpilot.selfdrive.navigation.widemapd import METERS_PER_PIXEL as WIDE_METERS_PER_PIXEL
-from openpilot.selfdrive.ui.mici.onroad.maneuver_icon import STRAIGHT, Maneuver, get_maneuver, lane_texture, maneuver_texture
+from openpilot.selfdrive.ui.mici.onroad.maneuver_icon import STRAIGHT, Maneuver, get_maneuver, lane_extent, lane_texture, maneuver_texture
 from openpilot.selfdrive.ui.mici.onroad.status import lerp_color
 from openpilot.selfdrive.ui.onroad.cameraview import CONNECTION_RETRY_INTERVAL
 from openpilot.selfdrive.ui.ui_state import ui_state
@@ -28,17 +28,21 @@ from openpilot.system.ui.lib.text_measure import fit_text, measure_text_cached
 from openpilot.system.ui.widgets import Widget
 
 PANEL_WIDTH = 261
-SLIM_WIDTH = 168  # with nothing to do for a while, for a larger road
+SLIM_WIDTH = 176  # with nothing to do for a while, for a larger road
 MARGIN = 14
 MISSING_SECONDS = 2  # without a map until the panel says so
 MAX_COAST = 1.0  # seconds the map moves on by itself after a frame
 MAP_PERIOD = 1 / 20  # seconds, as the camera's
 MIN_TURN = 0.2  # degrees worth rotating the map for, which takes twice the time to draw
 
-# of the car in the panel: slim, wide
-CAR_X = (124, PANEL_WIDTH / 2)
-CAR_Y = (152, 176)
-LANES_CAR_DOWN = 8  # with lanes under the instruction
+# The panel has three bands: the next maneuver, the map, the trip. Text is never over the map.
+# What to do starts on the left edge, distances end on the right edge, the car and the arrival are on the center line.
+TOP_ROW, TOP_SIZE = 7, 36  # the arrow or the lanes, and the distance
+NAME_ROW, TEXT_SIZE = 44, 24
+MAP_TOP = 72
+TRIP_ROW = 200
+ARRIVAL_ROW = 173  # when the trip row is too narrow for it
+CAR_ABOVE = 20  # the first row of the trip
 CAR_SIZE = 30
 # A map covers the panel from 1.02. It zooms in for a maneuver.
 FAR_ZOOM, NEAR_ZOOM = 1.04, 1.55  # of the model's map
@@ -55,12 +59,18 @@ SLIM_SECONDS = NEAR_SECONDS + 20  # to the maneuver for the panel to get slim, s
 SLIM_SPEED = 10  # m/s, to count with when slower
 THEN_DISTANCE = 350  # meters from one maneuver to the next to show both
 
-PROMPT_Y, PROMPT_HEIGHT = 143, 46  # between the text and the steering bar
-MAX_LANES = 8
-LANE_WIDTH, LANE_SIZE = 34, 30
-LANES_HEIGHT = 38
-NAME_LINE = 24
+ARROW_INSET = 5  # of the arrow in its icon
+LANE_GAP, MIN_LANE_SIZE = 12, 26
+# under the turn signal of an alert, above the steering bar
+PROMPT_Y, PROMPT_HEIGHT = 110, 44
+PROMPT_SIZE, PROMPT_ROOM = 32, 150
+MAX_STOPS = 5
 ARRIVAL_HOLD = 45  # seconds the arrival can move before its minute does
+
+STATUS_MAP_ALPHA = 0.3  # of the map under a status
+
+# a lane's directions, and the one to follow: '' for any, None if it's not one to be in
+Lane = tuple[tuple[str, ...], str | None]
 
 WHITE = rl.Color(255, 255, 255, 255)
 QUIET = rl.Color(255, 255, 255, 150)
@@ -99,20 +109,6 @@ def short_name(name: str) -> str:
   return ' '.join(words)
 
 
-@lru_cache(maxsize=64)
-def name_lines(name: str, room: float, two: bool) -> tuple[tuple[str, ...], int]:
-  """On one line, or on two for a name that would get cut. And their size."""
-  font = gui_app.font(FontWeight.SEMI_BOLD)
-  words = name.split()
-  if two and len(words) > 1 and measure_text_cached(font, name, 22).x > room:
-    for size in range(24, 19, -1):
-      count = next((n for n in range(len(words) - 1, 0, -1) if measure_text_cached(font, ' '.join(words[:n]), size).x <= room), 0)
-      if count and (size == 20 or measure_text_cached(font, ' '.join(words[count:]), size).x <= room):
-        return (' '.join(words[:count]), fit_text(FontWeight.SEMI_BOLD, ' '.join(words[count:]), size, size, room)[0]), size
-  name, size = fit_text(FontWeight.SEMI_BOLD, name, 26, 22, room)
-  return (name,), size
-
-
 @lru_cache(maxsize=4)
 def get_time_zone(name: str) -> ZoneInfo | None:
   try:
@@ -131,7 +127,7 @@ def text_parts(text: str, size: int) -> tuple[list[tuple[str, int, float]], floa
   font = gui_app.font(FontWeight.SEMI_BOLD)
   parts, x = [], 0.0
   for part in re.findall(r'[^\W\d_]+|[^\sa-zA-Z]+', text):
-    part_size = round(size * 0.66) if part.isalpha() else size
+    part_size = round(size * 0.66) if part.isalpha() and part != text else size
     parts.append((part, part_size, x))
     x += measure_text_cached(font, part, part_size).x + (6 if part == 'h' else 3)
   return parts, x - 3
@@ -152,13 +148,33 @@ def fit_figures(texts: tuple[str, ...], size: int, min_size: int, room: float) -
     size -= 1
 
 
-def _shade(width: int, height: int, opened: float, header: float) -> np.ndarray:
-  """How black the map gets towards the edges: under the text at the top and bottom, and into the camera and the end of the screen."""
+@lru_cache(maxsize=16)
+def fit_lanes(lanes: tuple[Lane, ...], size: int, room: float) -> tuple[list[tuple[tuple[str, ...], str | None, float]], int, float]:
+  """The lanes with their x, their size, and the width of all. The ones furthest from those to be in go when there are too many."""
+  while True:
+    for lane_size in range(size, MIN_LANE_SIZE - 1, -1):
+      placed, x = [], 0.0
+      for directions, follow in lanes:
+        left, right = lane_extent(directions)
+        placed.append((directions, follow, x))
+        x += (right - left) * lane_size + LANE_GAP
+      if x - LANE_GAP <= room or (len(lanes) <= 1 and lane_size == MIN_LANE_SIZE):
+        return placed, lane_size, x - LANE_GAP
+    active = [i for i, (_, follow) in enumerate(lanes) if follow is not None] or [0]
+    lanes = lanes[1:] if active[0] >= len(lanes) - 1 - active[-1] else lanes[:-1]
+
+
+def arrival_up(opened: float) -> float:
+  """Whether the arrival has its own row: it leaves the trip row before the others get near."""
+  return min(1.0, 3 * (1 - opened))
+
+
+def _shade(width: int, height: int, trip: float) -> np.ndarray:
+  """How black the map gets towards the edges of its band."""
   y, x = np.arange(height)[:, None], np.arange(width)[None]
-  top = np.interp(y, [0, 70 + header, 112 + header], [0.94, 0.8, 0])
-  bottom = np.interp(height - 1 - y, [0, 56 - 16 * opened, 84 - 14 * opened], [0.94, 0.8, 0])
+  band = np.interp(y, [MAP_TOP - 4, MAP_TOP + 18], [1, 0]) + np.interp(y, [trip - 20, trip - 2], [0, 1])
   sides = np.interp(np.minimum(x, width - 1 - x), [0, 26], [1, 0]) ** 1.5
-  return np.ascontiguousarray(np.round(255 * (1 - (1 - top) * (1 - bottom) * (1 - sides))), dtype=np.uint8)
+  return np.ascontiguousarray(np.round(255 * (1 - (1 - np.minimum(band, 1)) * (1 - sides))), dtype=np.uint8)
 
 
 def _car_image(size: int) -> np.ndarray:
@@ -240,10 +256,10 @@ class NavigationPanel(Widget):
     self._maneuver = STRAIGHT
     self._wide_panel = True
     self._opened = FirstOrderFilter(1.0, 0.13, dt)  # from slim to wide
-    self._lanes: list[tuple[tuple[str, ...], str | None]] = []  # their directions, and the one to follow: '' for any
+    self._lanes: list[Lane] = []
     self._lanes_alpha = FirstOrderFilter(0.0, 0.15, dt)
-    self._header = FirstOrderFilter(0.0, 0.15, dt)  # pixels of lanes or a second line under the instruction
     self._prompt_alpha = FirstOrderFilter(0.0, 0.1, dt)
+    self._prompt_left = False
     self._arrival: datetime | None = None
     self._trip_length = 0.0  # meters, to the next stop
     self._destination: dict | None = None
@@ -303,13 +319,8 @@ class NavigationPanel(Widget):
       self._arrival = arrival
 
   @staticmethod
-  def _get_lanes(instruction) -> list[tuple[tuple[str, ...], str | None]]:
-    lanes = [(tuple(str(d) for d in lane.directions), str(lane.activeDirection).replace('none', '') if lane.active else None) for lane in instruction.lanes]
-    if len(lanes) > MAX_LANES:  # the ones around those to be in
-      active = [i for i, (_, follow) in enumerate(lanes) if follow is not None] or [0]
-      first = min(max((active[0] + active[-1] + 1 - MAX_LANES) // 2, 0), len(lanes) - MAX_LANES)
-      lanes = lanes[first:first + MAX_LANES]
-    return lanes
+  def _get_lanes(instruction) -> list[Lane]:
+    return [(tuple(str(d) for d in lane.directions), str(lane.activeDirection).replace('none', '') if lane.active else None) for lane in instruction.lanes]
 
   @property
   def width(self) -> int:
@@ -347,7 +358,7 @@ class NavigationPanel(Widget):
     return math.exp(self._zoom.update(math.log(zoom)))
 
   def _draw_map(self, rect: rl.Rectangle, attention: float, opened: float):
-    alpha = self._map_alpha.update(self.map_ready)
+    alpha = self._map_alpha.update(self.map_ready * (STATUS_MAP_ALPHA if self._status() is not None else 1.0))
     if self.map_ready or not self.routing:
       self._map_seen = rl.get_time()
     zoom = self._update_zoom(attention)
@@ -362,10 +373,11 @@ class NavigationPanel(Widget):
                 rl.Color(255, 255, 255, round(255 * alpha)), False)
 
   def _update_canvas(self, width: int, height: int, zoom: float, light: float, opened: float):
-    car = (float(np.interp(opened, [0, 1], CAR_X)), float(np.interp(opened, [0, 1], CAR_Y)) + LANES_CAR_DOWN * self._lanes_alpha.x)
-    if self._shade_key != (key := (width, height, round(self._header.x))):
+    trip = TRIP_ROW - (TRIP_ROW - ARRIVAL_ROW) * arrival_up(opened) if self._arrival_text() else TRIP_ROW
+    car = (width / 2, trip - CAR_ABOVE)
+    if self._shade_key != (key := (width, height, round(trip))):
       self._shade_key = key
-      self._shade = _shade(width, height, opened, key[2])
+      self._shade = _shade(width, height, key[2])
     if self._canvas.shape[:2] != (height, width):
       self._canvas = np.empty((height, width, 4), dtype=np.uint8)
     self._canvas[:] = (0, 0, 0, 255)
@@ -398,80 +410,79 @@ class NavigationPanel(Widget):
                 rl.Vector2(EGO[0] * zoom, (EGO[1] - driven) * zoom), turned if abs(turned) > MIN_TURN else 0.0,
                 rl.Color(level, level, level, round(255 * alpha)), True)
 
+  def _draw_way(self, x: float, y: float, room: float, size: int, attention: float, alpha: float) -> float:
+    """The arrow, or the lanes instead when they are known. And how much room it takes."""
+    lanes_alpha = self._lanes_alpha.x if self._lanes else 0.0
+    if lanes_alpha < 0.98:
+      icon = maneuver_texture(self._maneuver, 42)
+      rl.draw_texture_pro(icon, rl.Rectangle(0, 0, icon.width, icon.height), rl.Rectangle(x - ARROW_INSET, y, size, size), rl.Vector2(0, 0), 0.0,
+                          with_alpha(lerp_color(QUIET, ACCENT, attention), alpha * (1 - lanes_alpha)))
+    if lanes_alpha < 0.02:
+      return size - ARROW_INSET
+
+    lanes, lane_size, width = fit_lanes(tuple(self._lanes), size, room)
+    alpha *= lanes_alpha
+    for i, (directions, follow, left) in enumerate(lanes):
+      if i > 0:
+        line = rl.Rectangle(round(x + left - LANE_GAP / 2) - 1, y + 7, 2, size - 14)
+        rl.draw_rectangle_rec(line, with_alpha(FAINT, 0.6 * alpha))
+      position = rl.Vector2(round(x + left - lane_extent(directions)[0] * lane_size), y + (size - lane_size) / 2)
+      if follow != '':
+        rl.draw_texture_v(lane_texture(directions, lane_size), position, with_alpha(FAINT, alpha))
+      if follow is not None:
+        rl.draw_texture_v(lane_texture((follow,) if follow else directions, lane_size), position, with_alpha(ACCENT, alpha))
+    return width
+
   def _draw_maneuver(self, rect: rl.Rectangle, attention: float):
-    maneuver, distance = self._maneuver, self._distance
-    x, y, right = rect.x + MARGIN, rect.y + 8, rect.x + rect.width - MARGIN
+    maneuver = self._maneuver
+    x, right = rect.x + MARGIN, rect.x + rect.width - MARGIN
 
-    icon_size, distance_size = round(30 + 12 * attention), round(28 + 10 * attention)
-    icon = maneuver_texture(maneuver, 42)
-    rl.draw_texture_pro(icon, rl.Rectangle(0, 0, icon.width, icon.height), rl.Rectangle(x - 2, y, icon_size, icon_size), rl.Vector2(0, 0), 0.0,
-                        lerp_color(QUIET, ACCENT, attention))
-    text = self._distance_text
-    text_x = x + icon_size + 5
-    size = measure_text_cached(self._bold, text, distance_size)
-    rl.draw_text_ex(self._bold, text, rl.Vector2(text_x, y + (icon_size - size.y) / 2), distance_size, 0, lerp_color(SOFT, WHITE, attention))
+    distance, color = self._distance_text, lerp_color(SOFT, WHITE, attention)
+    width = text_parts(distance, TOP_SIZE)[1]
+    draw_figure(distance, right - width, rect.y + TOP_ROW, TOP_SIZE, color)
+    way = self._draw_way(x, rect.y + TOP_ROW, PANEL_WIDTH - 3 * MARGIN - width, TOP_SIZE, attention, 1.0)
 
-    then = self._then(distance)
-    if then is not None and attention > 0.5:
-      icon = maneuver_texture(then, 28)
-      rl.draw_texture_v(icon, rl.Vector2(right - icon.width, y + (icon_size - icon.height) / 2), SOFT)
-      size = measure_text_cached(self._semi_bold, 'then', 20)
-      if right - icon.width - 4 - size.x > text_x + measure_text_cached(self._bold, text, distance_size).x + 8:
-        rl.draw_text_ex(self._semi_bold, 'then', rl.Vector2(right - icon.width - 4 - size.x, y + (icon_size - size.y) / 2), 20, 0, QUIET)
+    then = self._then(self._distance)
+    if then is not None and attention > 0.5 and not (self._lanes and self._lanes_alpha.x > 0.02):
+      size = measure_text_cached(self._semi_bold, 'then', 18)
+      if x + way + 10 + size.x + 4 + 26 < right - width - 8:
+        rl.draw_text_ex(self._semi_bold, 'then', rl.Vector2(x + way + 10, rect.y + TOP_ROW + 13), 18, 0, QUIET)
+        rl.draw_texture_v(maneuver_texture(then, 26), rl.Vector2(x + way + 12 + size.x, rect.y + TOP_ROW + 7), SOFT)
 
     if maneuver[0] == 'arrive':
       destination = ui_state.nav_destination  # updated from another thread
       name = stop_name(destination) if destination is not None else ''
     else:
       name = short_name(ui_state.sm['navInstruction'].maneuverPrimaryText)
-    # laid out for the width the panel is going to have
+    # for the width the panel is going to have
     room = (PANEL_WIDTH if self._wide_panel else SLIM_WIDTH) - 2 * MARGIN
-    lines, name_size = name_lines(name, room, not self._wide_panel)
-    for i, line in enumerate(lines):
-      rl.draw_text_ex(self._semi_bold, line, rl.Vector2(x, y + icon_size + 1 + NAME_LINE * i), name_size, 0, lerp_color(QUIET, WHITE, attention))
-    self._header.update(max(LANES_HEIGHT * (self._lanes_alpha.x > 0.5), NAME_LINE * (len(lines) - 1)))
-    self._draw_lanes(x, y + icon_size + 35, PANEL_WIDTH - 2 * MARGIN, self._lanes_alpha.x)
+    if not self._wide_panel and (number := re.match(r'Exit [^:]+(?=: )', name)) and measure_text_cached(self._semi_bold, name, 20).x > room:
+      name = number[0]
+    name, size = fit_text(FontWeight.SEMI_BOLD, name, TEXT_SIZE, 20, room)
+    rl.draw_text_ex(self._semi_bold, name, rl.Vector2(x, rect.y + NAME_ROW + (TEXT_SIZE - size) * 0.8), size, 0, lerp_color(QUIET, WHITE, attention))
 
   @property
   def _distance_text(self) -> str:
     return 'now' if self._distance < NOW_DISTANCE else format_distance(self._distance)
 
-  def _draw_lanes(self, x: float, y: float, room: float, alpha: float):
-    """Where they go, and in color the ones to be in."""
-    if alpha < 0.02 or not self._lanes:
-      return
-    width = min(LANE_WIDTH, room / len(self._lanes))
-    size = min(LANE_SIZE, int(width) - 2)
-    for i, (directions, follow) in enumerate(self._lanes):
-      if i > 0:
-        rl.draw_rectangle_rec(rl.Rectangle(round(x + i * width) - 1, y + 5, 2, size - 10), with_alpha(FAINT, 0.6 * alpha))
-      position = rl.Vector2(round(x + i * width + (width - size) / 2), y)
-      if follow != '':
-        rl.draw_texture_v(lane_texture(directions, size), position, with_alpha(FAINT, alpha))
-      if follow is not None:
-        rl.draw_texture_v(lane_texture((follow,) if follow else directions, size), position, with_alpha(ACCENT, alpha))
-
-  def render_prompt(self, rect: rl.Rectangle, showing: bool):
-    """The maneuver under a lane change alert, which covers the panel."""
+  def render_prompt(self, rect: rl.Rectangle, event: str, showing: bool):
+    """The maneuver under the turn signal of a lane change alert, which covers the panel."""
+    if event != 'laneChange':  # which comes after the one with the side
+      self._prompt_left = event.endswith('Left')
     self._update_state()
     alpha = self._prompt_alpha.update(showing and self.routing)
     if alpha < 0.02 or not self.routing:
       return
-    attention = self._attention.x
-    text, size, icon_size = self._distance_text, 34, 36
-    lanes_width = LANE_WIDTH * len(self._lanes) if self._lanes_alpha.x > 0.5 else 0
-    text_size = measure_text_cached(self._bold, text, size)
-    width = 12 + icon_size + 6 + text_size.x + (14 + lanes_width if lanes_width else 0) + 16
-    strip = rl.Rectangle(round(rect.x + rect.width - width - 12), rect.y + PROMPT_Y, round(width), PROMPT_HEIGHT)
+    attention, text = self._attention.x, self._distance_text
+    text_width = text_parts(text, PROMPT_SIZE)[1]
+    with_lanes = self._lanes and self._lanes_alpha.x > 0.02
+    way = fit_lanes(tuple(self._lanes), PROMPT_SIZE, PROMPT_ROOM)[2] if with_lanes else PROMPT_SIZE - ARROW_INSET
+    width = way + text_width + 3 * MARGIN
+    strip = rl.Rectangle(round(rect.x + 12 if self._prompt_left else rect.x + rect.width - width - 12), rect.y + PROMPT_Y, round(width), PROMPT_HEIGHT)
     rl.draw_rectangle_rounded(strip, 0.5, 10, rl.Color(0, 0, 0, round(215 * alpha)))
-    icon = maneuver_texture(self._maneuver, 42)
-    rl.draw_texture_pro(icon, rl.Rectangle(0, 0, icon.width, icon.height),
-                        rl.Rectangle(strip.x + 12, strip.y + (strip.height - icon_size) / 2, icon_size, icon_size), rl.Vector2(0, 0), 0.0,
-                        with_alpha(lerp_color(QUIET, ACCENT, attention), alpha))
-    x = strip.x + 12 + icon_size + 6
-    rl.draw_text_ex(self._bold, text, rl.Vector2(x, strip.y + (strip.height - text_size.y) / 2), size, 0, with_alpha(lerp_color(SOFT, WHITE, attention), alpha))
-    if lanes_width:
-      self._draw_lanes(x + text_size.x + 14, strip.y + (strip.height - LANE_SIZE) / 2, lanes_width, alpha)
+    y = strip.y + (strip.height - PROMPT_SIZE) / 2
+    self._draw_way(strip.x + MARGIN, y, PROMPT_ROOM, PROMPT_SIZE, attention, alpha)
+    draw_figure(text, strip.x + strip.width - MARGIN - text_width, y, PROMPT_SIZE, with_alpha(lerp_color(SOFT, WHITE, attention), alpha))
 
   def _then(self, distance: float) -> Maneuver | None:
     """The maneuver right after the next one."""
@@ -488,32 +499,29 @@ class NavigationPanel(Widget):
     return f'{at:%H:%M}' if ui_state.is_metric else f'{at:%I:%M %p}'.lstrip('0')
 
   def _draw_trip(self, rect: rl.Rectangle, opened: float):
-    """What is left to the next stop and when it ends, and how many stops come after it."""
+    """What is left to the next stop, when the car gets there, and how many stops come after it."""
     instruction = ui_state.sm['navInstruction']
     x, right, bottom = rect.x + MARGIN, rect.x + rect.width - MARGIN, rect.y + rect.height
     duration, distance = format_duration(max(0, instruction.timeRemaining)), format_distance(max(0, instruction.distanceRemaining))
     arrival = self._arrival_text()
-    stops = f'+{ui_state.nav_stops_after}' if ui_state.nav_stops_after else ''
+    wide_size, _ = fit_figures((duration, *([arrival] if arrival else []), distance), TEXT_SIZE, 18, PANEL_WIDTH - 2 * MARGIN)
+    slim_size, _ = fit_figures((duration, distance), TEXT_SIZE, 18, SLIM_WIDTH - 2 * MARGIN)
+    size = min(wide_size, slim_size)  # the same at every width
+    y = rect.y + TRIP_ROW + (TEXT_SIZE - size) * 0.8
+    left_width, right_width = text_parts(duration, size)[1], text_parts(distance, size)[1]
+    draw_figure(duration, x, y, size, SOFT)
+    draw_figure(distance, right - right_width, y, size, SOFT)
+    if arrival:  # goes down between them when there is room
+      width = text_parts(arrival, size)[1]
+      center = rect.x + (rect.width - width) / 2
+      between = min(max(center, x + left_width + 8), right - right_width - 8 - width)
+      up = arrival_up(opened)
+      draw_figure(arrival, between + (center - between) * up, y - (TRIP_ROW - ARRIVAL_ROW) * up, size, WHITE)
 
-    if (alpha := 2 * opened - 1) > 0.02:  # on one line
-      figures = [(duration, SOFT), *([(arrival, WHITE)] if arrival else []), *([(stops, QUIET)] if stops else []), (distance, SOFT)]
-      room = PANEL_WIDTH - 2 * MARGIN
-      size, widths = fit_figures(tuple(text for text, _ in figures), 27, 18, room)
-      gap, left = (right - x - sum(widths)) / (len(figures) - 1), x
-      for (text, color), width in zip(figures, widths, strict=True):
-        draw_figure(text, left, bottom - 13 - size, size, with_alpha(color, alpha))
-        left += width + gap
-    if (alpha := 1 - 2 * opened) > 0.02:  # the main one larger on a line above
-      room = SLIM_WIDTH - 2 * MARGIN
-      main, rest = (arrival, (duration, distance)) if arrival else (duration, (distance,))
-      size, _ = fit_figures((main, stops) if stops else (main,), 34, 24, room)
-      draw_figure(main, x, bottom - 36 - size, size, with_alpha(WHITE, alpha))
-      if stops:
-        draw_figure(stops, right - text_parts(stops, 22)[1], bottom - 36 - 24, 22, with_alpha(QUIET, alpha))
-      size, widths = fit_figures(rest, 23, 16, room)
-      draw_figure(rest[0], x, bottom - 12 - size, size, with_alpha(SOFT, alpha))
-      if len(rest) > 1:
-        draw_figure(rest[1], right - widths[1], bottom - 12 - size, size, with_alpha(SOFT, alpha))
+    stops = min(ui_state.nav_stops_after, MAX_STOPS)  # as dots after the line to this one
+    for i in range(stops):
+      rl.draw_circle_v(rl.Vector2(right - 3 - 10 * i, bottom - 7), 3, SOFT)
+    right -= 10 * stops + (2 if stops else 0)
 
     # how far along
     done = 1 - instruction.distanceRemaining / self._trip_length if self._trip_length > 0 else 0.0
@@ -534,7 +542,7 @@ class NavigationPanel(Widget):
     return None
 
   def _draw_status(self, rect: rl.Rectangle, title: str, detail: str):
-    y = rect.y + rect.height / 2 - (28 if title and detail else 10)
+    y = rect.y + (MAP_TOP + TRIP_ROW) / 2 - (28 if title and detail else 14)
     for text, weight, max_size, color in ((title, FontWeight.BOLD, 32, WHITE), (detail, FontWeight.SEMI_BOLD, 22, QUIET)):
       if not text:
         continue

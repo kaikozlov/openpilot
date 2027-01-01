@@ -308,8 +308,8 @@ class AugmentedRoadView(CameraView):
       self._navigation.touched = self.is_pressed and not self._bookmark_icon.interacting() and \
                                  gui_app.last_mouse_event.pos.x > self._content_rect.x + self._content_rect.width
       self._navigation.render(rl.Rectangle(self._content_rect.x + self._content_rect.width, self.rect.y, navigation_width, self.rect.height))
-    elif navigating and alert_to_render is not None and alert_to_render.alert_type.split('/')[0] in LANE_CHANGE_ALERTS:
-      self._navigation.render_prompt(self._content_rect, showing)
+    elif navigating and alert_to_render is not None and (event := alert_to_render.alert_type.split('/')[0]) in LANE_CHANGE_ALERTS:
+      self._navigation.render_prompt(self._content_rect, event, showing)
 
     self._bookmark_icon.render(self.rect)
 

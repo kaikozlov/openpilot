@@ -124,6 +124,13 @@ def lane_texture(directions: tuple[str, ...], size: int) -> rl.Texture:
   return alpha_texture(_lane_alpha(directions, round(size * gui_app._scale)), size)
 
 
+def lane_extent(directions: tuple[str, ...]) -> tuple[float, float]:
+  """From where to where its arrows go, of the width of the icon."""
+  left = any(d.lower().endswith('left') for d in directions)
+  right = any(d.lower().endswith('right') for d in directions)
+  return (2 if left else 11) / GRID, (38 if right else 29) / GRID
+
+
 @cache
 def maneuver_texture(maneuver: Maneuver, size: int) -> rl.Texture:
   return alpha_texture(_alpha(*maneuver, round(size * gui_app._scale)), size)

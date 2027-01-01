@@ -33,15 +33,21 @@ class TestMiciNavigation(OpenpilotTestCase):
   def test_lanes(self):
     from openpilot.cereal import messaging
     from openpilot.selfdrive.ui.mici.onroad.maneuver_icon import _lane_alpha
-    from openpilot.selfdrive.ui.mici.onroad.navigation import MAX_LANES, NavigationPanel
+    from openpilot.selfdrive.ui.mici.onroad.navigation import NavigationPanel, fit_lanes
     instruction = messaging.new_message('navInstruction').navInstruction
     instruction.lanes = [{'directions': ['left', 'straight']}, {'directions': ['straight', 'slightRight'], 'active': True, 'activeDirection': 'slightRight'},
                          {'directions': ['right'], 'active': True}]
     lanes = NavigationPanel._get_lanes(instruction.as_reader())
     self.assertEqual(lanes, [(('left', 'straight'), None), (('straight', 'slightRight'), 'slightRight'), (('right',), '')])
-    instruction.lanes = [{'directions': ['straight'], 'active': i == 10} for i in range(12)]  # the ones around the one to be in
-    lanes = NavigationPanel._get_lanes(instruction.as_reader())
-    self.assertEqual((len(lanes), lanes[6][1]), (MAX_LANES, ''))
+    placed, size, width = fit_lanes(tuple(lanes), 36, 150)
+    self.assertEqual((len(placed), size), (3, 36))
+    self.assertLessEqual(width, 150)
+    for active in (0, 5, 10, 11):  # too many: the ones to be in stay
+      many = tuple((('straight',), 'straight' if i == active else None) for i in range(12))
+      placed, size, width = fit_lanes(many, 36, 134)
+      self.assertIn('straight', [follow for _, follow, _ in placed])
+      self.assertGreater(len(placed), 3)
+      self.assertLessEqual(width, 134)
 
     for a, b in [('left', 'right'), ('slightLeft', 'slightRight')]:
       difference = abs(_lane_alpha((a,), 40).astype(int) - _lane_alpha((b,), 40)[:, ::-1])
