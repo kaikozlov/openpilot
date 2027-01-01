@@ -68,6 +68,7 @@ MAX_STOPS = 5
 ARRIVAL_HOLD = 45  # seconds the arrival can move before its minute does
 
 STATUS_MAP_ALPHA = 0.3  # of the map under a status
+USED_HOLD = 1.0  # seconds, a shorter gap in the route the model gets doesn't show
 
 # a lane's directions, and the one to follow: '' for any, None if it's not one to be in
 Lane = tuple[tuple[str, ...], str | None]
@@ -76,7 +77,7 @@ WHITE = rl.Color(255, 255, 255, 255)
 QUIET = rl.Color(255, 255, 255, 150)
 FAINT = rl.Color(255, 255, 255, 80)
 SOFT = rl.Color(255, 255, 255, 190)
-ACCENT = rl.Color(118, 240, 160, 255)
+ACCENT = rl.Color(84, 160, 255, 255)  # as the route the model gets, lighter for the thin arrows
 
 SHORT_WORDS = {'Street': 'St', 'Avenue': 'Ave', 'Boulevard': 'Blvd', 'Drive': 'Dr', 'Road': 'Rd', 'Highway': 'Hwy', 'Parkway': 'Pkwy', 'Freeway': 'Fwy',
                'Expressway': 'Expy', 'Turnpike': 'Tpke', 'Lane': 'Ln', 'Court': 'Ct', 'Place': 'Pl', 'Circle': 'Cir', 'Terrace': 'Ter', 'Mount': 'Mt'}
@@ -204,13 +205,26 @@ class MapSource:
     self._meters_per_pixel = meters_per_pixel
     self.view: MapView | None = None
     self.time = -math.inf  # of its frame
+    self._data = b''
+    self._used = False
 
   @property
   def ready(self) -> bool:
     return self.view is not None and 0 <= rl.get_time() - self.time < self._stale_seconds
 
-  def update(self, detail: float) -> bool:
-    """Whether there is a new map."""
+  def update(self, detail: float, used: bool, driven: float) -> bool:
+    """Whether there is a new map, or the one there is looks different now."""
+    if self._receive():
+      self.time = rl.get_time()
+    elif used == self._used or not self.ready:
+      return False
+    self._used = used
+    self.view = map_view(self._data, detail, used, driven / (self._meters_per_pixel or model_map.METERS_PER_PIXEL))
+    if self._meters_per_pixel is not None:
+      self.view.meters_per_pixel = self._meters_per_pixel
+    return True
+
+  def _receive(self) -> bool:
     if not self._client.is_connected():
       if rl.get_time() - self._last_connect < CONNECTION_RETRY_INTERVAL:
         return False
@@ -223,10 +237,7 @@ class MapSource:
     if not self._client.timestamp_sof:  # without a usable map, mapsd publishes black frames with a zero timestamp
       self.time = -math.inf
       return False
-    self.view = map_view(frame.data, detail)
-    if self._meters_per_pixel is not None:
-      self.view.meters_per_pixel = self._meters_per_pixel
-    self.time = rl.get_time()
+    self._data = bytes(frame.data)
     return True
 
 
@@ -238,6 +249,8 @@ class NavigationPanel(Widget):
     self._map = MapSource('mapsd', 3)
     self._wide_map = MapSource('widemapd', 2, WIDE_METERS_PER_PIXEL)
     self._map_seen = 0.0
+    self._route_used_time = -math.inf
+    self._driven = 0.0  # meters
     self._car = _car_image(CAR_SIZE)
     self._shade = np.empty((0, 0), dtype=np.uint8)
     self._shade_key: tuple | None = None
@@ -250,6 +263,7 @@ class NavigationPanel(Widget):
     self._zoomed = False
     self._wide = False
     self._attention = FirstOrderFilter(0.0, 0.25, dt)
+    self._route_used = FirstOrderFilter(0.0, 0.1, dt)
     self._maneuver_id: tuple | None = None
     self._distance = 0.0
     self._near = False
@@ -279,7 +293,12 @@ class NavigationPanel(Widget):
     return self._map.ready or self._wide_map.ready
 
   def _update_state(self):
-    if self._map.update(self._attention.x) | self._wide_map.update(1.0):
+    if ui_state.sm.alive['modelV2'] and ui_state.sm['modelV2'].navEnabled:
+      self._route_used_time = rl.get_time()
+    used = 0 <= rl.get_time() - self._route_used_time < USED_HOLD
+    self._route_used.update(used)
+    self._driven += max(ui_state.sm['carState'].vEgo, 0.0) / gui_app.target_fps
+    if self._map.update(self._attention.x, used, self._driven) | self._wide_map.update(1.0, used, self._driven):
       self._drawn_at = max(self._drawn_at, rl.get_time() - MAP_PERIOD + 1 / gui_app.target_fps)  # drawn in the next frame, to spread the work
     if ui_state.nav_destination != self._destination:
       self._destination = ui_state.nav_destination
@@ -410,13 +429,18 @@ class NavigationPanel(Widget):
                 rl.Vector2(EGO[0] * zoom, (EGO[1] - driven) * zoom), turned if abs(turned) > MIN_TURN else 0.0,
                 rl.Color(level, level, level, round(255 * alpha)), True)
 
+  @property
+  def _accent(self) -> rl.Color:
+    """Of what to do. The color of the route is mostly under the next maneuver when that is close, so this shows it too."""
+    return lerp_color(WHITE, ACCENT, self._route_used.x)
+
   def _draw_way(self, x: float, y: float, room: float, size: int, attention: float, alpha: float) -> float:
     """The arrow, or the lanes instead when they are known. And how much room it takes."""
     lanes_alpha = self._lanes_alpha.x if self._lanes else 0.0
     if lanes_alpha < 0.98:
       icon = maneuver_texture(self._maneuver, 42)
       rl.draw_texture_pro(icon, rl.Rectangle(0, 0, icon.width, icon.height), rl.Rectangle(x - ARROW_INSET, y, size, size), rl.Vector2(0, 0), 0.0,
-                          with_alpha(lerp_color(QUIET, ACCENT, attention), alpha * (1 - lanes_alpha)))
+                          with_alpha(lerp_color(QUIET, self._accent, attention), alpha * (1 - lanes_alpha)))
     if lanes_alpha < 0.02:
       return size - ARROW_INSET
 
@@ -430,7 +454,7 @@ class NavigationPanel(Widget):
       if follow != '':
         rl.draw_texture_v(lane_texture(directions, lane_size), position, with_alpha(FAINT, alpha))
       if follow is not None:
-        rl.draw_texture_v(lane_texture((follow,) if follow else directions, lane_size), position, with_alpha(ACCENT, alpha))
+        rl.draw_texture_v(lane_texture((follow,) if follow else directions, lane_size), position, with_alpha(self._accent, alpha))
     return width
 
   def _draw_maneuver(self, rect: rl.Rectangle, attention: float):

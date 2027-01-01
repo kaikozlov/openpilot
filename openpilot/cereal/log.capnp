@@ -1065,6 +1065,7 @@ struct ModelDataV2 {
   modelExecutionTime @15 :Float32;
   rawPredictions @16 :Data;
   big @27 :Bool;
+  navEnabled @22 :Bool;  # the model got the route for this frame
 
   # predicted future position, orientation, etc..
   position @4 :XYZTData;
@@ -1173,7 +1174,6 @@ struct ModelDataV2 {
   deprecated :group {
     temporalPose @21 :Pose;
     gpuExecutionTime @17 :Float32;
-    navEnabled @22 :Bool;
     locationMonoTime @24 :UInt64;
   }
 }

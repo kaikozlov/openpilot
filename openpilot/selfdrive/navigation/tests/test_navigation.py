@@ -27,7 +27,7 @@ from openpilot.selfdrive.modeld.helpers import model_nav_heading_half_window, mo
 from openpilot.selfdrive.modeld.modeld import gate_nav_inputs, wide_calib_from_model
 from openpilot.selfdrive.navigation import model_map
 from openpilot.selfdrive.navigation.helpers import GPS_DELAY, CarCourse, DrivenDistance
-from openpilot.selfdrive.navigation.map_view import MANEUVER_COLOR, ROUTE_COLOR, map_view, road_colors
+from openpilot.selfdrive.navigation.map_view import MANEUVER_COLOR, ROUTE_COLOR, UNUSED_ROUTE_COLOR, _mark_end, map_view, road_colors
 from openpilot.selfdrive.navigation.mapsd import MODEL_MAP_PERIOD, PREFETCH_DISTANCE, RELOCATE_SECONDS, ROUTE_TIMEOUT, MapsD, split_route
 from openpilot.selfdrive.navigation.navd import (
   MANEUVER_TRANSITION_THRESHOLD, MAX_ROUTE_POINTS, RECOMPUTE_HOLD, REROUTE_TIME_MIN, RESUME_TIME, ROUTE_RESEND_PERIOD, START_RESEND_PERIOD,
@@ -35,7 +35,7 @@ from openpilot.selfdrive.navigation.navd import (
 )
 from openpilot.selfdrive.navigation.pmtiles import PMTiles, decode_directory, tile_id
 from openpilot.selfdrive.navigation.renderer import (
-  MAJOR, MEDIUM, MINOR, SIZE, STREET, TRACK, MapRenderer, draw_segments, mercator, project, stroke_widths,
+  EGO, MAJOR, MEDIUM, MINOR, SIZE, STREET, TRACK, MapRenderer, draw_segments, mercator, project, stroke_widths,
 )
 from openpilot.selfdrive.navigation.route import HEADING_HALF_WINDOW, METERS_PER_DEGREE, RouteTracker
 from openpilot.selfdrive.navigation.tiles import RemoteTiles
@@ -986,8 +986,35 @@ class TestModelMap(unittest.TestCase):
                           ((round(row) + 10, 128), MANEUVER_COLOR), ((250, 128), road_colors(1.0)[135, :3]), ((250, 200), (0, 0, 0))]:
       np.testing.assert_array_equal(view.image[y, x], (*color, 255))
     self.assertLess(map_view(model_map.pack(picture, numbers).tobytes(), detail=0.0).image[250, 128, 0], view.image[250, 128, 0] / 2)
+    line, arrow = ((view.image[round(row) - 10:round(row) + 11, x] == 255).all(axis=-1).sum() for x in (145, 155))
+    self.assertGreater(arrow, 1.5 * line)  # where the marked part ends
+    unused = [map_view(model_map.pack(picture, numbers).tobytes(), used=False, driven=driven).image for driven in (0, 2, 9)]
+    ahead = [(image[150:190, 128, :3] == UNUSED_ROUTE_COLOR).all(axis=-1) for image in unused]
+    self.assertTrue(0.4 < ahead[0].mean() < 0.8)
+    np.testing.assert_array_equal(ahead[1][4:], ahead[0][2:-2])  # the dashes come closer with the road
+    np.testing.assert_array_equal(ahead[2], ahead[0])
+    self.assertFalse(any((image[..., :3] == ROUTE_COLOR).all(axis=-1).any() for image in unused))
     self.assertEqual([change[1:] for change in view.changes], [('turn', 1), ('arrive', 0)])
     self.assertAlmostEqual(view.changes[0][0], turn[12] * 1000, places=2)
+
+  def test_maneuver_arrow(self):
+    def end(*points):  # meters to the right and ahead
+      mark = np.array(points, dtype=float)[:, ::-1]
+      picture = np.zeros(model_map.PICTURE_SHAPE, dtype=np.uint8)
+      picture[1] = picture[2] = model_map.draw(mark, np.array([0, len(mark)]), np.array([255]))
+      for used in (True, False):
+        self.assertTrue(map_view(model_map.pack(picture, np.zeros(model_map.NUMBERS_LEN, dtype=np.float32)).tobytes(), used=used).image.any())
+      return _mark_end(picture[2], EGO)
+
+    for points, tip, way in [(((0, 20), (0, 60), (60, 60)), (60, 60), (1, 0)), (((0, 20), (0, 60), (-60, 60)), (-60, 60), (-1, 0)),
+                             (((0, 0), (0, 90)), (0, 90), (0, -1)), (((10, -5), (60, 45)), (60, 45), (2 ** -0.5, -2 ** -0.5))]:
+      found = end(*points)
+      assert found is not None
+      np.testing.assert_allclose(found[0], [EGO[0] + tip[0] / model_map.METERS_PER_PIXEL, EGO[1] - tip[1] / model_map.METERS_PER_PIXEL], atol=2.5)
+      np.testing.assert_allclose(found[1], way, atol=0.2)
+    self.assertIsNone(end((0, 5), (0, 8)))
+    empty = np.zeros(model_map.FRAME_SIZE, dtype=np.uint8).tobytes()
+    self.assertFalse(map_view(empty).image[..., :3].any())
 
   def test_navd_is_gone(self):
     self.assertTrue(self.step()[2])

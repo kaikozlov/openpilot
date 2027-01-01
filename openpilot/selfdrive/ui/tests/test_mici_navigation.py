@@ -2,6 +2,8 @@ from datetime import UTC, datetime
 from types import SimpleNamespace
 from unittest.mock import MagicMock, patch
 
+import numpy as np
+
 from openpilot.common.test import OpenpilotTestCase
 
 
@@ -56,11 +58,11 @@ class TestMiciNavigation(OpenpilotTestCase):
 
   def _panel(self, navigation):
     sm = MagicMock()
-    sm.valid = sm.alive = {'navInstruction': True}
+    sm.valid = sm.alive = {'navInstruction': True, 'modelV2': True}
     instruction = SimpleNamespace(maneuverType='turn', maneuverModifier='right', maneuverPrimaryText='A St', maneuverDistance=5000.0, distanceRemaining=9000.0,
                                   timeRemaining=600.0, lanes=[], timeZone='America/Chicago')
     car = SimpleNamespace(vEgo=30.0)
-    sm.__getitem__.side_effect = {'navInstruction': instruction, 'carState': car}.get
+    sm.__getitem__.side_effect = {'navInstruction': instruction, 'carState': car, 'modelV2': SimpleNamespace(navEnabled=True)}.get
     for name, value in (('ui_state', SimpleNamespace(sm=sm, is_metric=False, nav_destination={}, nav_stops_after=0)), ('latest_gps_source', lambda _: 'gps'),
                         ('system_time_valid', lambda: True)):
       patcher = patch.object(navigation, name, value)
@@ -91,6 +93,36 @@ class TestMiciNavigation(OpenpilotTestCase):
     self.assertEqual(width(100, 15), navigation.SLIM_WIDTH)
     with patch.object(navigation, 'latest_gps_source', lambda _: None):  # has something to say
       self.assertEqual(width(100, 15), navigation.PANEL_WIDTH)
+
+  def test_route_used(self):
+    from openpilot.selfdrive.navigation import model_map
+    from openpilot.selfdrive.navigation.map_view import ROUTE_COLOR
+    from openpilot.selfdrive.ui.mici.onroad import navigation
+    panel, _, _ = self._panel(navigation)
+    picture = np.zeros(model_map.PICTURE_SHAPE, dtype=np.uint8)
+    picture[1, 100:190, 127:130] = 255
+    frame = SimpleNamespace(data=model_map.pack(picture, np.zeros(model_map.NUMBERS_LEN, dtype=np.float32)))
+    now = [0.0]
+
+    def step(seconds: float, used: bool, frames: bool = True) -> tuple[bool, float]:
+      """Whether the route on the map is the one the model gets, and how much the arrow looks like that"""
+      navigation.ui_state.sm['modelV2'].navEnabled = used
+      with patch.object(navigation.rl, 'get_time', lambda: now[0]), patch.object(panel, '_wide_map', navigation.MapSource('wide', 9, 7.8)):
+        panel._map._client = MagicMock(timestamp_sof=1)
+        panel._map._client.recv.side_effect = lambda timeout_ms: frame if frames else None
+        for _ in range(round(seconds * navigation.gui_app.target_fps)):
+          now[0] += 1 / navigation.gui_app.target_fps
+          panel._update_state()
+      assert panel._map.view is not None
+      return bool((panel._map.view.image[..., :3] == ROUTE_COLOR).all(axis=-1).any()), panel._route_used.x
+
+    self.assertEqual(step(0.5, False), (False, 0))
+    color, arrow = step(0.5, True)
+    self.assertTrue(color and arrow > 0.95)
+    self.assertTrue(step(0.8, False)[0])  # a short gap
+    self.assertTrue(step(0.1, True)[0])
+    color, arrow = step(1.6, False, frames=False)  # the color changes without a new map too
+    self.assertTrue(not color and arrow < 0.05)
 
   def test_arrival(self):
     from openpilot.selfdrive.ui.mici.onroad import navigation

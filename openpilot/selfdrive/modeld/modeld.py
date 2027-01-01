@@ -574,6 +574,7 @@ def main(demo=False):
         valid=nav_ok, distance_mode=model.nav_distance_mode,
         include_destination=model.nav_include_destination, out=nav_vec_arr,
       )
+    nav_enabled = (model.has_map or model.has_navigation) and (map_ok or not model.has_map) and (nav_ok or not model.has_navigation)
     if model.has_map or model.has_navigation:
       gated_map, gated_nav = gate_nav_inputs(
         nav_map_arr, zero_nav_map_arr, nav_vec_arr, zero_nav_vec_arr, vec_desire,
@@ -617,6 +618,7 @@ def main(demo=False):
                      publish_state, meta_main.frame_id, meta_extra.frame_id, frame_id,
                      frame_drop_ratio, meta_main.timestamp_eof, model_execution_time, extrinsics_calibration_seen)
       modelv2_send.modelV2.big = model.chestnut
+      modelv2_send.modelV2.navEnabled = nav_enabled
 
       desire_state = modelv2_send.modelV2.meta.desireState
       l_lane_change_prob = desire_state[log.Desire.laneChangeLeft]
