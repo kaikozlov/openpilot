@@ -195,11 +195,12 @@ class ResultsLayout(NavigationList):
     self._search_id += 1
     self._position = car_position()
     dongle_id = ui_state.params.get("DongleId")
+    destination = next(iter(get_trip(ui_state.params)), None)
 
     def run(search_id=self._search_id, position=self._position):
       answer: list[dict] | str
       try:
-        answer = search(query, dongle_id, position, MAX_RESULTS) or "nothing found"
+        answer = search(query, dongle_id, position, MAX_RESULTS, destination) or "nothing found"
       except Exception as e:
         answer = nav_error(e)
         cloudlog.error(f"navigation search failed: {type(e).__name__}, {answer}")
@@ -221,7 +222,8 @@ class ResultsLayout(NavigationList):
       self._results = answer[:MAX_RESULTS]
       self._scroller.scroll_panel.set_offset(0.0)
       for i, (row, result) in enumerate(zip(self._rows, self._results, strict=False)):
-        row.set_text(str(result['place_name']), short_address(str(result['address'])), distance_to(result, self._position))
+        distance = distance_to(result, self._position) + (" back" if result.get('back') else "")  # why a nearer one comes later
+        row.set_text(str(result['place_name']), short_address(str(result['address'])), distance)
         row.appear(0.05 * min(i, 3))
 
 

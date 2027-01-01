@@ -1,3 +1,4 @@
+import json
 import tempfile
 import unittest
 from pathlib import Path
@@ -89,6 +90,63 @@ class TestDestinations(unittest.TestCase):
     self.assertEqual(first, {'latitude': 1.001, 'longitude': -1.001, 'place_name': 'Taco Bell', 'address': '1 Main St, Springfield'})
     self.assertEqual((second['latitude'], second['longitude']), (2.0, -2.0))
     self.assertEqual(get.call_args.kwargs['params']['proximity'], '-1.50000,1.50000')
+
+  def found(self, answer, around=(), query='taco bell', destination=None):
+    """The names of a search from 0, 0, and how many requests it took. A place is (name, km east, km north) and maybe a feature type."""
+    def feature(name, east, north, kind='poi', **properties):
+      return {'geometry': {'coordinates': [east / 111.195, north / 111.195]}, 'properties': {'name': name, 'feature_type': kind, **properties}}
+    def reply(places):
+      return MagicMock(**{'json.return_value': {'features': [feature(*p[:4], **(p[4] if len(p) > 4 else {})) for p in places]}})
+    with patch('requests.get', side_effect=[reply(answer), around if isinstance(around, Exception) else reply(around)]) as get:
+      results = search(query, None, near=(0, 0), limit=10, destination=destination)
+      self.boxes = [call.kwargs['params'].get('bbox') for call in get.call_args_list]
+    return [r['place_name'] + (' back' if r.get('back') else '') for r in results], get.call_count
+
+  def test_nearest_of_a_chain(self):
+    far, near, next_town = ('Taco Bell', 400, 0), ('Taco Bell Cantina', 0, 3), ('KFC / Taco Bell', 0, -20)
+    other = ('Taco Casa', 0, 1)
+    self.assertEqual(self.found([far, other, near], [near, next_town, other]), (['Taco Bell Cantina', 'KFC / Taco Bell', 'Taco Bell', 'Taco Casa'], 2))
+    self.assertEqual(self.found([far, near], [near, ('Taco Bell Drive Thru', 0, 2.9)])[0], ['Taco Bell Cantina', 'Taco Bell'])  # one store
+    self.assertEqual(self.found([far, near], requests.Timeout())[0], ['Taco Bell Cantina', 'Taco Bell'])  # without the second answer
+    self.assertEqual(self.found([far, near], query='tacobel')[0], ['Taco Bell Cantina', 'Taco Bell'])
+    self.assertEqual(self.found([far, near], query='taco bell springfield'), (['Taco Bell', 'Taco Bell Cantina'], 1))  # says where
+    self.assertEqual(self.found([], query='taco bell'), ([], 1))
+    self.assertEqual(self.found([("Denny's", 90, 0), ("Denny's", 0, 8), ('Denny Church', 0, 1)], query='dennys')[0], ["Denny's", "Denny's", 'Denny Church'])
+
+  def test_nearest_of_a_category(self):
+    gas = {'poi_category_ids': ['gas_station', 'fuel']}
+    stations = [('Pilot', 0, 9, 'poi', gas), ('Shell', 0, 2, 'poi', gas), ('Las Vegas Grill', 0, 1)]
+    for query in ('gas', 'gas stations'):
+      self.assertEqual(self.found(stations, query=query)[0], ['Shell', 'Pilot', 'Las Vegas Grill'])
+    airports = [('Springfield Airport', 0, 30), ('Airport Inn', 0, 1)]
+    self.assertEqual(self.found(airports, query='airport'), (['Springfield Airport', 'Airport Inn'], 1))
+
+  def test_towns_and_addresses(self):
+    town, store = ('Culver', 300, 0, 'place'), ("Culver's", 0, 5)
+    self.assertEqual(self.found([town, store], query='culvers')[0], ["Culver's", 'Culver'])
+    self.assertEqual(self.found([town, store], query='culver'), (['Culver', "Culver's"], 1))
+    self.assertEqual(self.found([store, ("Culver's", 0, 9), town], query='culver')[0], ["Culver's", 'Culver', "Culver's"])
+    street = [('Walmart', 95, 0, 'address'), ('Walmart Drive', 90, 0, 'street'), ('Walmart', 80, 0)]
+    self.assertEqual(self.found(street, [('Walmart Supercenter', 0, 4)], query='walmart')[0], ['Walmart Supercenter', 'Walmart', 'Walmart', 'Walmart Drive'])
+    address = [('12 Oak St', 50, 0, 'address'), ('12 Oak St Lofts', 0, 1)]
+    self.assertEqual(self.found(address, query='12 oak st'), (['12 Oak St', '12 Oak St Lofts'], 1))
+
+  def test_on_a_trip(self):
+    destination = make_stop(0, 2, 'east')
+    def store(coordinates, to=(2, 0)):
+      self.path.mkdir(exist_ok=True)
+      (self.path / 'route.json').write_text(json.dumps({'destination': to, 'steps': [{'geometry': {'coordinates': coordinates}}]}))
+    behind, ahead, aside = ('Taco Bell', -4, 0), ('Taco Bell ahead', 9, 0.3), ('Taco Bell aside', 6, 6.5)
+    places = [behind, aside, ahead]
+    self.assertEqual(self.found(places, destination=destination)[0], ['Taco Bell', 'Taco Bell aside', 'Taco Bell ahead'])  # no route yet
+    store([[-1, 0], [1, 0], [2, 0]])
+    self.assertEqual(self.found(places, destination=destination)[0], ['Taco Bell ahead', 'Taco Bell back', 'Taco Bell aside'])
+    west, south, east, north = (float(x) for x in self.boxes[1].split(','))
+    self.assertTrue(-0.2 < west < 0 and 0.7 < east < 1 and -0.2 < south < 0 < north < 0.2)
+    store([[-1, 1], [2, 1]])  # the car is somewhere else
+    self.assertEqual(self.found(places, destination=destination)[0][0], 'Taco Bell')
+    store([[-1, 0], [2, 0]], to=(3, 0))  # an older trip's
+    self.assertEqual(self.found(places, destination=destination)[0][0], 'Taco Bell')
 
   def test_errors(self):
     forbidden = requests.HTTPError('token', response=MagicMock(status_code=403))
