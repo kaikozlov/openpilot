@@ -21,6 +21,7 @@ LIMIT_STEADY_TIME = 1.0  # seconds a limit has to stay, signs come and go for a 
 LIMIT_FORGET_TIME = 5.0  # seconds without a limit before the same one is a new one
 LIMIT_AGREE_DISTANCE = 150.0  # m the car and the route have to differ for, one has a change before the other
 LIMIT_OFFER_TIME = 10.0  # seconds the driver has to take a limit
+LIMIT_REACT_TIME = 0.3  # seconds after an offer comes up that a press isn't an answer to it yet
 LIMIT_DRIVER_TIME = 5.0  # seconds after the driver sets a speed near the next limit, seeing the sign first, that it holds
 LIMIT_DRIVER_CHANGE = 8  # kph, 5 mph
 LIMIT_STOP_SPEED = 8  # kph, 5 mph. below it the speed of the car says nothing about the road
@@ -149,9 +150,13 @@ class SpeedLimitCruise:
     self.offer = target
     self._offer_frames = 0
 
-  def take(self, direction: int, v_cruise: float, held_frames: int) -> bool:
-    """Whether a button held toward the offer, and pressed after it came up, takes it"""
-    return bool(self.offer) and (self.offer - v_cruise) * direction > 0 and held_frames <= self._offer_frames
+  def answer(self, direction: int, v_cruise: float, held_frames: int) -> float | None:
+    """The set speed after a button answers the offer: toward it takes it, away from it turns it down. None if it isn't an answer"""
+    if not self.offer or (self._offer_frames - held_frames) * DT_CTRL < LIMIT_REACT_TIME:
+      return None
+    speed = self.offer if (self.offer - v_cruise) * direction > 0 else v_cruise
+    self.withdraw()
+    return speed
 
   def driver_set(self, v_cruise: float) -> None:
     """A driver who sets the speed for the disputed limit goes by that one"""
@@ -175,7 +180,7 @@ class VCruiseHelper:
     self.button_timers = {ButtonType.decelCruise: 0, ButtonType.accelCruise: 0}
     self.button_change_states = {btn: {"standstill": False, "enabled": False} for btn in self.button_timers}
     self.speed_limit = SpeedLimitCruise()
-    self.took_speed_limit = False  # with the button held now
+    self.answered_speed_limit = False  # with the button held now
     self.default_v_cruise_kph = 0.  # set when engaging from a stop without a limit, for the first limit to replace
     self.enabled_last = False
     self.frames_since_button = math.inf
@@ -270,14 +275,13 @@ class VCruiseHelper:
     if not self.button_change_states[button_type]["enabled"]:
       return
 
-    if long_press:
-      if self.took_speed_limit:
-        return
-      if self.speed_limit.take(CRUISE_INTERVAL_SIGN[button_type], self.v_cruise_kph, self.button_timers[button_type]):
-        self.v_cruise_kph = self.speed_limit.offer
-        self.speed_limit.withdraw()
-        self.took_speed_limit = True
-        return
+    if self.answered_speed_limit:
+      return
+    answer = self.speed_limit.answer(CRUISE_INTERVAL_SIGN[button_type], self.v_cruise_kph, self.button_timers[button_type])
+    if answer is not None:
+      self.v_cruise_kph = answer
+      self.answered_speed_limit = True
+      return
 
     v_cruise_delta = v_cruise_delta * (5 if long_press else 1)
     if long_press and self.v_cruise_kph % v_cruise_delta != 0:  # partial interval
@@ -303,7 +307,7 @@ class VCruiseHelper:
       if b.type.raw in self.button_timers:
         # Start/end timer and store current state on change of button pressed
         self.button_timers[b.type.raw] = 1 if b.pressed else 0
-        self.took_speed_limit = False
+        self.answered_speed_limit = False
         self.button_change_states[b.type.raw] = {"standstill": CS.cruiseState.standstill, "enabled": enabled}
 
   def initialize_v_cruise(self, CS, initial_speed: int) -> None:

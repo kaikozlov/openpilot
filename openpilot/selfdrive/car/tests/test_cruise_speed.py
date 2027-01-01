@@ -318,8 +318,6 @@ class TestSpeedLimit(OpenpilotTestCase):
     self.engage(70, v_ego=70)
     self.drive(3, 25)
     assert (self.set_speed, self.offer) == (70, 25)
-    self.press(down, 25)  # as always
-    assert (self.set_speed, self.offer) == (69, 25)
     self.press(down, 25, seconds=3 * hold)  # once, for as long as it is held
     assert (self.set_speed, self.offer) == (25, 0)
     self.press(up, 25, seconds=hold)
@@ -327,12 +325,10 @@ class TestSpeedLimit(OpenpilotTestCase):
 
     self.drive(3, 65)
     assert (self.set_speed, self.offer) == (30, 65)
-    self.press(down, 65, seconds=hold)  # away from it
-    assert (self.set_speed, self.offer) == (25, 65)
     self.drive(LIMIT_OFFER_TIME, 65)
-    assert (self.set_speed, self.offer) == (25, 0)
+    assert (self.set_speed, self.offer) == (30, 0)
     self.press(up, 65, seconds=hold)
-    assert self.set_speed == 30
+    assert self.set_speed == 35
 
     self.drive(1.5, 70, button=up, pressed=True)  # held since before the offer
     self.drive(DT_CTRL, 70, button=up)
@@ -378,6 +374,40 @@ class TestSpeedLimit(OpenpilotTestCase):
         assert (self.set_speed, self.offer) == (other, 0)
         self.drive(2, 60, route=60)
         assert self.set_speed == 60
+
+  def test_answer_an_offer(self):
+    down, up = ButtonType.decelCruise, ButtonType.accelCruise
+    hold = CRUISE_LONG_PRESS * DT_CTRL + 0.1
+    for limit, toward, away in ((40, down, up), (70, up, down)):
+      for seconds in (0.1, hold, 3 * hold):
+        with self.subTest(limit=limit, seconds=seconds):
+          self.start_on_highway()
+          self.drive(self.agree_time + 1.5, limit, route=60)
+          assert self.offer == limit
+          self.press(toward, limit, seconds=seconds, route=60)
+          assert (self.set_speed, self.offer) == (limit, 0)
+
+          self.start_on_highway()
+          self.drive(self.agree_time + 1.5, limit, route=60)
+          self.press(away, limit, seconds=seconds, route=60)
+          self.drive(DT_CTRL, limit, route=60)
+          assert (self.set_speed, self.offer, round(self.sign)) == (60, 0, 60)
+          self.press(toward, limit, route=60)  # the buttons are back to normal
+          assert self.set_speed == (59 if toward == down else 61)
+          self.press(toward, limit, seconds=hold, route=60)
+          assert self.set_speed == (55 if toward == down else 65)
+          self.drive(60, limit, route=60)  # and it doesn't ask again
+          assert self.offer == 0
+
+  def test_press_as_an_offer_comes_up(self):
+    for before in (0.05, -0.1):  # seconds the press starts before the offer
+      self.start_on_highway()
+      self.drive(self.agree_time - 2, 40, route=60)
+      while not self.offer and self.helper.speed_limit._differ_distance < LIMIT_AGREE_DISTANCE - before * 60 * CV.MPH_TO_MS:
+        self.drive(DT_CTRL, 40, route=60)
+      self.drive(max(0., -before), 40, route=60)
+      self.press(ButtonType.decelCruise, 40, route=60)
+      assert (self.set_speed, self.offer) == (59, 40)
 
   def test_driver_goes_by_the_disputed_limit(self):
     self.start_on_highway()

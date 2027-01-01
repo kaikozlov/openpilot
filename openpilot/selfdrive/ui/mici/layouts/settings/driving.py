@@ -26,7 +26,7 @@ class DrivingLayoutMici(NavScroller):
     self._match_speed_limit = BigParamControl("match speed limit", "MatchSpeedLimit", toggle_callback=set_match,
                                               description="Set the max speed to each new speed limit, from your car or your route.\n" +
                                                           "A change you make holds until the next limit.\n" +
-                                                          "For a change of over 20 mph (32 km/h), hold + or – to accept it.")
+                                                          "When it asks about a limit, press + or – toward it to accept, or the other way to keep your speed.")
     self._speed_limit_offset = SpeedLimitOffsetButton()
 
     def sets_speed():

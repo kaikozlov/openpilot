@@ -305,8 +305,8 @@ class HudRenderer(Widget):
     rl.draw_text_ex(self._font_bold, sign_text, rl.Vector2(sign.x + (sign.width - sign_text_size.x) / 2, sign.y + (sign.height - sign_text_size.y) / 2),
                     sign_size, 0, black)
 
-    # a limit far from the set speed waits for the driver to hold a button
-    label = tr("LIMIT") if not self._speed_limit_offer else tr("hold +") if self._speed_limit_offer > self.set_speed else tr("hold –")
+    # a limit far from the set speed waits for the driver to press a button
+    label = tr("LIMIT") if not self._speed_limit_offer else tr("press +") if self._speed_limit_offer > self.set_speed else tr("press –")
     label_width = measure_text_cached(self._font_semi_bold, label, FONT_SIZES.max_speed).x
     _draw_text(self._font_semi_bold, label, rl.Vector2(sign.x + (sign.width - label_width) / 2, label_y), FONT_SIZES.max_speed, alpha, rect)
 
