@@ -1,10 +1,12 @@
 import time
 import raylib_nb as rl
 import openpilot.cereal.messaging as messaging
+from openpilot.cereal import log
 from openpilot.selfdrive.ui.mici.layouts.home import MiciHomeLayout
 from openpilot.selfdrive.ui.mici.layouts.settings.settings import SettingsLayout
 from openpilot.selfdrive.ui.mici.layouts.offroad_alerts import MiciOffroadAlerts
 from openpilot.selfdrive.ui.mici.onroad.augmented_road_view import AugmentedRoadView
+from openpilot.selfdrive.ui.mici.layouts.settings.navigation import NavigationScreen
 from openpilot.selfdrive.ui.ui_state import device, ui_state
 from openpilot.selfdrive.ui.mici.layouts.onboarding import OnboardingWindow
 from openpilot.selfdrive.ui.body.layouts.onroad import BodyLayout
@@ -15,6 +17,7 @@ from openpilot.system.ui.lib.application import gui_app
 
 
 ONROAD_DELAY = 2.5  # seconds
+RESUME_SEARCH_DELAY = 1.0  # seconds at a stop
 GREET_IGNITION_OFF_TIME = 60 * 60  # greet again when the car turns on after being off this long
 
 
@@ -26,6 +29,7 @@ class MiciMainLayout(Scroller):
 
     self._prev_onroad = False
     self._prev_standstill = False
+    self._standstill_time = 0.0
     self._onroad_time_delay: float | None = None
     self._prev_ignition = False
     self._ignition_off_time = time.monotonic()  # home already greets on boot
@@ -120,15 +124,23 @@ class MiciMainLayout(Scroller):
 
     # FIXME: these two pops can interrupt user interacting in the settings
     if (self._onroad_time_delay is not None and rl.get_time() - self._onroad_time_delay >= ONROAD_DELAY and
-        not oracle_bringup_active()):
+        not oracle_bringup_active() and not isinstance(gui_app.get_active_widget(), NavigationScreen)):
       gui_app.pop_widgets_to(self, lambda: self._scroll_to(self._onroad_layout))
       self._onroad_time_delay = None
 
     # When car leaves standstill, pop nav stack and scroll to onroad
     CS = ui_state.sm["carState"]
     if not CS.standstill and self._prev_standstill:
+      self._settings_layout.navigation_panel.interrupt_search()
       gui_app.pop_widgets_to(self, lambda: self._scroll_to(self._onroad_layout))
     self._prev_standstill = CS.standstill
+
+    # A search goes on at the next stop
+    if not CS.standstill:
+      self._standstill_time = rl.get_time()
+    elif (ui_state.started and rl.get_time() - self._standstill_time > RESUME_SEARCH_DELAY and gui_app.get_active_widget() is self and
+          ui_state.sm["selfdriveState"].alertStatus == log.SelfdriveState.AlertStatus.normal):
+      self._settings_layout.navigation_panel.resume_search()
 
   def _on_interactive_timeout(self):
     # Don't pop if onboarding

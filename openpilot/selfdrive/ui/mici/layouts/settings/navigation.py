@@ -104,9 +104,13 @@ class SearchDialog(NavigationScreen, BigInputDialog):
 
   def show_event(self):
     super().show_event()
-    if time.monotonic() - self._changed_at > KEEP_SEARCH:
+    if not self.is_kept:
       self.clear()
     self._found_for = None  # places can have changed
+
+  @property
+  def is_kept(self) -> bool:
+    return bool(self._keyboard.text()) and time.monotonic() - self._changed_at <= KEEP_SEARCH
 
   def clear(self):
     self._keyboard.set_text("")
@@ -267,13 +271,27 @@ class NavigationLayoutMici(NavigationList):
     self._scroller.add_widgets([self._undo_row, self._trip_row, self._search_row, *self._place_rows])
     self._results = ResultsLayout(self._pick)
     self._search = SearchDialog(self._places, self._pick, self._open_results)
+    self._interrupted: NavigationScreen | None = None
 
   def set_go_callback(self, callback: Callable[[], None]):
     """Called with a new trip while driving, to get back to the road."""
     self._go_callback = callback
 
+  def interrupt_search(self):
+    """Before the road takes the screen."""
+    self._interrupted = next((w for w in (self._results, self._search) if gui_app.widget_in_stack(w)), None)
+
+  def resume_search(self):
+    interrupted, self._interrupted = self._interrupted, None
+    if interrupted is not None and self._search.is_kept:
+      gui_app.push_widget(self)
+      gui_app.push_widget(self._search)
+      if interrupted is self._results:
+        gui_app.push_widget(self._results)
+
   def show_event(self):
     super().show_event()
+    self._interrupted = None
     self._ended = []
     self._refresh(places=True)
 
