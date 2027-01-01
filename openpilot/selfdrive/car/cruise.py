@@ -22,6 +22,7 @@ LIMIT_FORGET_TIME = 5.0  # seconds without a limit before the same one is a new 
 LIMIT_OFFER_TIME = 10.0  # seconds the driver has to take a limit
 LIMIT_DRIVER_TIME = 5.0  # seconds after the driver sets a speed near the next limit, seeing the sign first, that it holds
 LIMIT_DRIVER_CHANGE = 8  # kph, 5 mph
+LIMIT_STOP_SPEED = 8  # kph, 5 mph. below it the speed of the car says nothing about the road
 
 ButtonEvent = car.CarState.ButtonEvent
 ButtonType = car.CarState.ButtonEvent.Type
@@ -77,11 +78,11 @@ class SpeedLimitCruise:
     if self._offer_frames * DT_CTRL >= LIMIT_OFFER_TIME:
       self.withdraw()
 
-  def use(self, speed: float) -> float | None:
-    """The target if it is near a speed, otherwise it is offered"""
+  def use(self, speed: float | None) -> float | None:
+    """The target if it is near a speed, otherwise it is offered. Without a speed to compare it to, the target"""
     self.withdraw()
     self._used = self.target
-    if abs(self.target - speed) <= LIMIT_MAX_CHANGE:
+    if speed is None or abs(self.target - speed) <= LIMIT_MAX_CHANGE:
       return self.target
     self.offer = self.target
     self._offer_frames = 0
@@ -105,6 +106,7 @@ class VCruiseHelper:
     self.button_change_states = {btn: {"standstill": False, "enabled": False} for btn in self.button_timers}
     self.speed_limit = SpeedLimitCruise()
     self.took_speed_limit = False  # with the button held now
+    self.default_v_cruise_kph = 0.  # set when engaging from a stop without a limit, for the first limit to replace
     self.enabled_last = False
     self.frames_since_button = math.inf
 
@@ -145,11 +147,13 @@ class VCruiseHelper:
   def _update_v_cruise_speed_limit(self, enabled):
     if not enabled:
       self.speed_limit.withdraw()
+      self.default_v_cruise_kph = 0.
     elif self.enabled_last and self.speed_limit.is_new:  # initialize_v_cruise uses it when enabling
-      target = self.speed_limit.use(self.v_cruise_kph)
+      target = self.speed_limit.use(self.v_cruise_kph if self.v_cruise_kph != self.default_v_cruise_kph else None)
       by_driver = self.frames_since_button * DT_CTRL < LIMIT_DRIVER_TIME and abs(self.speed_limit.target - self.v_cruise_kph) <= LIMIT_DRIVER_CHANGE
       if target is not None and not by_driver:
         self.v_cruise_kph = target
+      self.default_v_cruise_kph = 0.
     self.enabled_last = enabled
 
   def _update_v_cruise_non_pcm(self, CS, enabled, is_metric):
@@ -229,15 +233,17 @@ class VCruiseHelper:
     if self.CP.pcmCruise:
       return
 
+    v_ego_kph = CS.vEgo * CV.MS_TO_KPH
     resume = any(b.type in (ButtonType.accelCruise, ButtonType.resumeCruise) for b in CS.buttonEvents) and self.v_cruise_initialized
     if resume and not (self.speed_limit.target and self.speed_limit.is_new):
       self.v_cruise_kph = self.v_cruise_kph_last
     elif self.speed_limit.target:
-      # not slower than the car drives, and no further up than a limit goes by itself
-      v_ego_kph = CS.vEgo * CV.MS_TO_KPH
-      v_cruise_kph = self.speed_limit.use(v_ego_kph) or min(initial_speed, self.speed_limit.target)
+      # not slower than the car drives, and no further up than a limit goes by itself, except from a stop
+      v_cruise_kph = self.speed_limit.use(v_ego_kph if v_ego_kph > LIMIT_STOP_SPEED else None) or min(initial_speed, self.speed_limit.target)
       self.v_cruise_kph = float(np.clip(max(v_cruise_kph, round(v_ego_kph)), V_CRUISE_MIN, V_CRUISE_MAX))
     else:
-      self.v_cruise_kph = int(round(np.clip(max(CS.vEgo * CV.MS_TO_KPH, initial_speed), V_CRUISE_INITIAL, V_CRUISE_MAX)))
+      self.v_cruise_kph = int(round(np.clip(max(v_ego_kph, initial_speed), V_CRUISE_INITIAL, V_CRUISE_MAX)))
+      if v_ego_kph <= LIMIT_STOP_SPEED:
+        self.default_v_cruise_kph = self.v_cruise_kph
 
     self.v_cruise_cluster_kph = self.v_cruise_kph

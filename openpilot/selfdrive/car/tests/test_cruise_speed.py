@@ -258,13 +258,39 @@ class TestSpeedLimit(OpenpilotTestCase):
 
   def test_engage(self):
     for limit, v_ego, set_speed, offer in ((70, 60, 70, 0), (70, 76, 76, 0), (35, 30, 35, 0), (20, 10, 20, 0),
-                                           (70, 30, 30, 70), (70, 0, 25, 70), (25, 60, 60, 25), (0, 50, 50, 0), (0, 0, 25, 0)):
+                                           (70, 30, 30, 70), (70, 0, 70, 0), (70, 4, 70, 0), (15, 0, 15, 0), (25, 60, 60, 25),
+                                           (0, 50, 50, 0), (0, 0, 25, 0)):
       with self.subTest(limit=limit, v_ego=v_ego):
         self.disengage(0)
         self.drive(10, limit)
         self.engage(limit, v_ego)
         self.drive(2, limit, v_ego)
         assert (self.set_speed, self.offer) == (set_speed, offer)
+
+  def test_first_limit_after_a_stop(self):
+    for limit in (15, 30, 45, 70):
+      self.disengage(0)
+      self.engage(0, v_ego=0)
+      self.drive(20, 0, v_ego=20)
+      assert self.set_speed == 25
+      self.drive(2, limit, v_ego=25)
+      assert (self.set_speed, self.offer) == (limit, 0)
+    self.drive(3, 25, v_ego=70)  # only the first
+    assert (self.set_speed, self.offer) == (70, 25)
+
+    for v_ego, button, set_speed in ((0, ButtonType.accelCruise, 26), (28, None, 28)):  # a speed the driver picked
+      self.disengage(0)
+      self.engage(0, v_ego=v_ego)
+      if button is not None:
+        self.press(button, 0)
+      self.drive(3, 70, v_ego=25)
+      assert (self.set_speed, self.offer) == (set_speed, 70)
+
+    self.disengage(0)
+    self.engage(0, v_ego=0, button=ButtonType.accelCruise)  # resume, the speed from before
+    assert self.set_speed == 28
+    self.drive(3, 70, v_ego=25)
+    assert (self.set_speed, self.offer) == (28, 70)
 
   def test_resume(self):
     self.drive(10, 70)
