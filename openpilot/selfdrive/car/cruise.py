@@ -3,6 +3,7 @@ import numpy as np
 
 from opendbc.car.structs import car
 from openpilot.common.constants import CV
+from openpilot.common.realtime import DT_CTRL
 
 
 # WARNING: this value was determined based on the model's training distribution,
@@ -13,6 +14,14 @@ V_CRUISE_MAX = 145
 V_CRUISE_UNSET = 255
 V_CRUISE_INITIAL = 40
 IMPERIAL_INCREMENT = round(CV.MPH_TO_KPH, 1)  # round here to avoid rounding errors incrementing set speed
+
+# a posted limit changes the set speed once, and a change by the driver holds until the next limit
+LIMIT_MAX_CHANGE = 34  # kph, 20 mph and the rounding of a set speed. a limit further away waits for the driver
+LIMIT_STEADY_TIME = 1.0  # seconds a limit has to stay, signs come and go for a moment
+LIMIT_FORGET_TIME = 5.0  # seconds without a limit before the same one is a new one
+LIMIT_OFFER_TIME = 10.0  # seconds the driver has to take a limit
+LIMIT_DRIVER_TIME = 5.0  # seconds after the driver sets a speed near the next limit, seeing the sign first, that it holds
+LIMIT_DRIVER_CHANGE = 8  # kph, 5 mph
 
 ButtonEvent = car.CarState.ButtonEvent
 ButtonType = car.CarState.ButtonEvent.Type
@@ -27,6 +36,65 @@ CRUISE_INTERVAL_SIGN = {
 }
 
 
+def get_speed_limit_target(speed_limit: float, offset_kph: int, is_metric: bool) -> float:
+  """Set speed in kph for a limit in m/s, a whole number in the units shown"""
+  if speed_limit <= 0:
+    return 0.
+  if is_metric:
+    target = round(speed_limit * CV.MS_TO_KPH) + offset_kph
+  else:
+    target = (round(speed_limit * CV.MS_TO_MPH) + round(offset_kph * CV.KPH_TO_MPH)) * IMPERIAL_INCREMENT
+  return float(np.clip(round(target, 1), V_CRUISE_MIN, V_CRUISE_MAX))
+
+
+class SpeedLimitCruise:
+  """The set speed for the posted limit"""
+  def __init__(self):
+    self.reset()
+
+  def reset(self):
+    self.target = 0.  # kph, 0 without a limit
+    self.offer = 0.  # kph, a target too far from the set speed, for the driver to take
+    self._used = 0.  # the last target set or offered
+    self._latest = 0.
+    self._latest_frames = 0
+    self._offer_frames = 0
+
+  @property
+  def is_new(self) -> bool:
+    return self.target != self._used
+
+  def update(self, target: float) -> None:
+    self._latest_frames = self._latest_frames + 1 if target == self._latest else 1
+    self._latest = target
+    if self._latest_frames * DT_CTRL >= (LIMIT_STEADY_TIME if target else LIMIT_FORGET_TIME):
+      self.target = target
+    if not self.target:
+      self.withdraw()
+      self._used = 0.
+
+    self._offer_frames += 1
+    if self._offer_frames * DT_CTRL >= LIMIT_OFFER_TIME:
+      self.withdraw()
+
+  def use(self, speed: float) -> float | None:
+    """The target if it is near a speed, otherwise it is offered"""
+    self.withdraw()
+    self._used = self.target
+    if abs(self.target - speed) <= LIMIT_MAX_CHANGE:
+      return self.target
+    self.offer = self.target
+    self._offer_frames = 0
+    return None
+
+  def take(self, direction: int, v_cruise: float, held_frames: int) -> bool:
+    """Whether a button held toward the offer, and pressed after it came up, takes it"""
+    return bool(self.offer) and (self.offer - v_cruise) * direction > 0 and held_frames <= self._offer_frames
+
+  def withdraw(self) -> None:
+    self.offer = 0.
+
+
 class VCruiseHelper:
   def __init__(self, CP):
     self.CP = CP
@@ -35,10 +103,21 @@ class VCruiseHelper:
     self.v_cruise_kph_last = 0
     self.button_timers = {ButtonType.decelCruise: 0, ButtonType.accelCruise: 0}
     self.button_change_states = {btn: {"standstill": False, "enabled": False} for btn in self.button_timers}
+    self.speed_limit = SpeedLimitCruise()
+    self.took_speed_limit = False  # with the button held now
+    self.enabled_last = False
+    self.frames_since_button = math.inf
 
   @property
   def v_cruise_initialized(self):
     return self.v_cruise_kph != V_CRUISE_UNSET
+
+  def update_speed_limit(self, target: float | None) -> None:
+    """target from get_speed_limit_target, None to not use limits"""
+    if target is None:
+      self.speed_limit.reset()
+    else:
+      self.speed_limit.update(target)
 
   def update_v_cruise(self, CS, enabled, is_metric):
     self.v_cruise_kph_last = self.v_cruise_kph
@@ -47,6 +126,7 @@ class VCruiseHelper:
       if not self.CP.pcmCruise:
         # if stock cruise is completely disabled, then we can use our own set speed logic
         self._update_v_cruise_non_pcm(CS, enabled, is_metric)
+        self._update_v_cruise_speed_limit(enabled)
         self.v_cruise_cluster_kph = self.v_cruise_kph
         self.update_button_timers(CS, enabled)
       else:
@@ -61,6 +141,16 @@ class VCruiseHelper:
     else:
       self.v_cruise_kph = V_CRUISE_UNSET
       self.v_cruise_cluster_kph = V_CRUISE_UNSET
+
+  def _update_v_cruise_speed_limit(self, enabled):
+    if not enabled:
+      self.speed_limit.withdraw()
+    elif self.enabled_last and self.speed_limit.is_new:  # initialize_v_cruise uses it when enabling
+      target = self.speed_limit.use(self.v_cruise_kph)
+      by_driver = self.frames_since_button * DT_CTRL < LIMIT_DRIVER_TIME and abs(self.speed_limit.target - self.v_cruise_kph) <= LIMIT_DRIVER_CHANGE
+      if target is not None and not by_driver:
+        self.v_cruise_kph = target
+    self.enabled_last = enabled
 
   def _update_v_cruise_non_pcm(self, CS, enabled, is_metric):
     # handle button presses. TODO: this should be in state_control, but a decelCruise press
@@ -98,6 +188,15 @@ class VCruiseHelper:
     if not self.button_change_states[button_type]["enabled"]:
       return
 
+    if long_press:
+      if self.took_speed_limit:
+        return
+      if self.speed_limit.take(CRUISE_INTERVAL_SIGN[button_type], self.v_cruise_kph, self.button_timers[button_type]):
+        self.v_cruise_kph = self.speed_limit.offer
+        self.speed_limit.withdraw()
+        self.took_speed_limit = True
+        return
+
     v_cruise_delta = v_cruise_delta * (5 if long_press else 1)
     if long_press and self.v_cruise_kph % v_cruise_delta != 0:  # partial interval
       self.v_cruise_kph = CRUISE_NEAREST_FUNC[button_type](self.v_cruise_kph / v_cruise_delta) * v_cruise_delta
@@ -111,6 +210,8 @@ class VCruiseHelper:
     self.v_cruise_kph = np.clip(round(self.v_cruise_kph, 1), V_CRUISE_MIN, V_CRUISE_MAX)
 
   def update_button_timers(self, CS, enabled):
+    self.frames_since_button = 0 if any(b.type.raw in self.button_timers for b in CS.buttonEvents) else self.frames_since_button + 1
+
     # increment timer for buttons still pressed
     for k in self.button_timers:
       if self.button_timers[k] > 0:
@@ -120,6 +221,7 @@ class VCruiseHelper:
       if b.type.raw in self.button_timers:
         # Start/end timer and store current state on change of button pressed
         self.button_timers[b.type.raw] = 1 if b.pressed else 0
+        self.took_speed_limit = False
         self.button_change_states[b.type.raw] = {"standstill": CS.cruiseState.standstill, "enabled": enabled}
 
   def initialize_v_cruise(self, CS, initial_speed: int) -> None:
@@ -127,8 +229,14 @@ class VCruiseHelper:
     if self.CP.pcmCruise:
       return
 
-    if any(b.type in (ButtonType.accelCruise, ButtonType.resumeCruise) for b in CS.buttonEvents) and self.v_cruise_initialized:
+    resume = any(b.type in (ButtonType.accelCruise, ButtonType.resumeCruise) for b in CS.buttonEvents) and self.v_cruise_initialized
+    if resume and not (self.speed_limit.target and self.speed_limit.is_new):
       self.v_cruise_kph = self.v_cruise_kph_last
+    elif self.speed_limit.target:
+      # not slower than the car drives, and no further up than a limit goes by itself
+      v_ego_kph = CS.vEgo * CV.MS_TO_KPH
+      v_cruise_kph = self.speed_limit.use(v_ego_kph) or min(initial_speed, self.speed_limit.target)
+      self.v_cruise_kph = float(np.clip(max(v_cruise_kph, round(v_ego_kph)), V_CRUISE_MIN, V_CRUISE_MAX))
     else:
       self.v_cruise_kph = int(round(np.clip(max(CS.vEgo * CV.MS_TO_KPH, initial_speed), V_CRUISE_INITIAL, V_CRUISE_MAX)))
 

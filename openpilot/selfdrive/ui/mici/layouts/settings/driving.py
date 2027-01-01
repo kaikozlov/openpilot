@@ -5,7 +5,7 @@ from openpilot.selfdrive.ui.mici.widgets.button import BigParamControl, BigMulti
 from openpilot.system.ui.lib.application import gui_app
 from openpilot.selfdrive.ui.layouts.settings.common import restart_needed_callback
 from openpilot.selfdrive.ui.ui_state import ui_state
-from openpilot.selfdrive.ui.mici.layouts.settings.initial_cruise_speed import InitialCruiseSpeedButton
+from openpilot.selfdrive.ui.mici.layouts.settings.initial_cruise_speed import InitialCruiseSpeedButton, SpeedLimitOffsetButton
 
 PERSONALITY_TO_INT = log.LongitudinalPersonality.schema.enumerants
 
@@ -20,7 +20,20 @@ class DrivingLayoutMici(NavScroller):
                                                                "Relaxed follows at the same distance as Standard, with gentler acceleration.\n" +
                                                                "Use the steering wheel distance button on supported cars.")
     self._initial_cruise_speed = InitialCruiseSpeedButton()
-    self._initial_cruise_speed.set_visible(lambda: ui_state.CP is not None and ui_state.has_longitudinal_control and not ui_state.CP.pcmCruise)
+
+    def set_match(checked: bool):
+      ui_state.match_speed_limit = checked
+    self._match_speed_limit = BigParamControl("match speed limit", "MatchSpeedLimit", toggle_callback=set_match,
+                                              description="Set the max speed to each new speed limit, from your car or your route.\n" +
+                                                          "A change you make holds until the next limit.\n" +
+                                                          "For a change of over 20 mph (32 km/h), hold + or – to accept it.")
+    self._speed_limit_offset = SpeedLimitOffsetButton()
+
+    def sets_speed():
+      return ui_state.CP is not None and ui_state.has_longitudinal_control and not ui_state.CP.pcmCruise
+    self._initial_cruise_speed.set_visible(sets_speed)
+    self._match_speed_limit.set_visible(sets_speed)
+    self._speed_limit_offset.set_visible(lambda: sets_speed() and ui_state.match_speed_limit)
     ldw_toggle = BigParamControl("lane departure warnings", "IsLdwEnabled",
                                  description="Warn when you drift across a detected lane line.\n" +
                                              "Only above 31 mph (50 km/h), with no turn signal.")
@@ -32,6 +45,8 @@ class DrivingLayoutMici(NavScroller):
     self._scroller.add_widgets([
       self._personality_toggle,
       self._initial_cruise_speed,
+      self._match_speed_limit,
+      self._speed_limit_offset,
       always_on_dm_toggle,
       ldw_toggle,
       enable_openpilot,
@@ -40,6 +55,7 @@ class DrivingLayoutMici(NavScroller):
     # Toggle lists
     self._refresh_toggles = (
       ("IsLdwEnabled", ldw_toggle),
+      ("MatchSpeedLimit", self._match_speed_limit),
       ("AlwaysOnDM", always_on_dm_toggle),
       ("OpenpilotEnabledToggle", enable_openpilot),
     )
@@ -69,6 +85,7 @@ class DrivingLayoutMici(NavScroller):
   def _update_toggles(self):
     ui_state.update_params()
     self._initial_cruise_speed.refresh()
+    self._speed_limit_offset.refresh()
 
     if ui_state.CP is not None:
       self._personality_toggle.set_visible(ui_state.has_longitudinal_control)

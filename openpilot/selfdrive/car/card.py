@@ -19,7 +19,7 @@ from opendbc.car.fw_versions import ObdCallback
 from opendbc.car.car_helpers import get_car, interfaces
 from opendbc.car.interfaces import CarInterfaceBase, RadarInterfaceBase
 from openpilot.selfdrive.pandad import can_capnp_to_list, can_list_to_can_capnp
-from openpilot.selfdrive.car.cruise import VCruiseHelper
+from openpilot.selfdrive.car.cruise import VCruiseHelper, get_speed_limit_target
 
 REPLAY = "REPLAY" in os.environ
 
@@ -65,7 +65,7 @@ class Car:
 
   def __init__(self, CI=None, RI=None) -> None:
     self.can_sock = messaging.sub_sock('can', timeout=20)
-    self.sm = messaging.SubMaster(['pandaStates', 'carControl', 'onroadEvents'])
+    self.sm = messaging.SubMaster(['pandaStates', 'carControl', 'onroadEvents', 'navInstruction'])
     self.pm = messaging.PubMaster(['sendcan', 'carState', 'carParams', 'carOutput', 'radarTracks'])
 
     self.can_rcv_cum_timeout_counter = 0
@@ -154,9 +154,14 @@ class Car:
 
     self.is_metric = self.params.get_bool("IsMetric")
     self.initial_cruise_speed = self.params.get("InitialCruiseSpeedKph", return_default=True)
+    self.speed_limit_offset = self.get_speed_limit_offset()
 
     # card is driven by can recv, expected at 100Hz
     self.rk = Ratekeeper(100, print_delay_threshold=None)
+
+  def get_speed_limit_offset(self) -> int | None:
+    """kph over the limit to drive, None to not drive by the limit"""
+    return self.params.get("SpeedLimitOffsetKph", return_default=True) if self.params.get_bool("MatchSpeedLimit") else None
 
   def state_update(self) -> tuple[car.CarState, structs.RadarDataT | None]:
     """carState update loop, driven by can"""
@@ -181,6 +186,12 @@ class Car:
     if can_rcv_valid and REPLAY:
       self.can_log_mono_time = messaging.log_from_bytes(can_strs[0]).logMonoTime
 
+    # the car's limit first, and the limit on the route for a car without one
+    if CS.speedLimit <= 0 and self.sm.alive['navInstruction'] and self.sm.valid['navInstruction']:
+      CS.speedLimit = self.sm['navInstruction'].speedLimit
+    offset = self.speed_limit_offset
+    self.v_cruise_helper.update_speed_limit(None if offset is None else get_speed_limit_target(CS.speedLimit, offset, self.is_metric))
+
     self.v_cruise_helper.update_v_cruise(CS, self.sm['carControl'].enabled, self.is_metric)
     if self.sm['carControl'].enabled and not self.CC_prev.enabled:
       # Use CarState w/ buttons from the step selfdrived enables on
@@ -189,6 +200,7 @@ class Car:
     # TODO: mirror the carState.cruiseState struct?
     CS.vCruise = float(self.v_cruise_helper.v_cruise_kph)
     CS.vCruiseCluster = float(self.v_cruise_helper.v_cruise_cluster_kph)
+    CS.vCruiseSpeedLimit = self.v_cruise_helper.speed_limit.offer
 
     return CS, RD
 
@@ -258,6 +270,7 @@ class Car:
     while not evt.is_set():
       self.is_metric = self.params.get_bool("IsMetric")
       self.initial_cruise_speed = self.params.get("InitialCruiseSpeedKph", return_default=True)
+      self.speed_limit_offset = self.get_speed_limit_offset()
       time.sleep(0.1)
 
   def card_thread(self):

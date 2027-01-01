@@ -11,6 +11,7 @@ from openpilot.system.ui.widgets.label import gui_label
 from openpilot.system.ui.widgets.list_view import ItemAction, BUTTON_HEIGHT, BUTTON_BORDER_RADIUS
 
 SPEED_STEP = 5
+OFFSET_MAX_KPH = 24  # 15 mph
 STEP_BUTTON_WIDTH = 160
 VALUE_FONT_SIZE = 50
 REPEAT_DELAY = 0.5  # seconds held before repeating
@@ -32,6 +33,18 @@ def get_speed_options() -> tuple[list[int], int]:
 def set_initial_cruise_speed(speed: int) -> None:
   """Save an initial cruise speed in display units"""
   ui_state.params.put("InitialCruiseSpeedKph", round(speed / _speed_conversion()), block=True)
+  ui_state.update_params()
+
+
+def get_offset_options() -> tuple[list[int], int]:
+  """Speeds over the limit in display units, and the index of the saved one"""
+  options = list(range(round(OFFSET_MAX_KPH * _speed_conversion()) + 1))
+  return options, max(0, min(len(options) - 1, round(ui_state.speed_limit_offset * _speed_conversion())))
+
+
+def set_speed_limit_offset(offset: int) -> None:
+  """Save a speed over the limit in display units"""
+  ui_state.params.put("SpeedLimitOffsetKph", round(offset / _speed_conversion()), block=True)
   ui_state.update_params()
 
 

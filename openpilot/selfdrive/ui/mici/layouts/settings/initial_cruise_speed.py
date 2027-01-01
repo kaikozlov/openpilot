@@ -2,7 +2,7 @@ import math
 import raylib_nb as rl
 from collections.abc import Callable
 
-from openpilot.selfdrive.ui.layouts.settings.initial_cruise_speed import get_speed_options, set_initial_cruise_speed
+from openpilot.selfdrive.ui.layouts.settings.initial_cruise_speed import get_offset_options, get_speed_options, set_initial_cruise_speed, set_speed_limit_offset
 from openpilot.selfdrive.ui.mici.widgets.button import BigButton, LABEL_COLOR
 from openpilot.selfdrive.ui.mici.widgets.dialog import BigDialogBase
 from openpilot.selfdrive.ui.ui_state import ui_state
@@ -30,9 +30,10 @@ def lerp(start: float, end: float, t: float) -> float:
 
 
 class SpeedScroller(Widget):
-  def __init__(self, change_callback: Callable[[], None]):
+  def __init__(self, get_options: Callable[[], tuple[list[int], int]], set_option: Callable[[int], None]):
     super().__init__()
-    self._change_callback = change_callback
+    self._get_options = get_options
+    self._set_option = set_option
 
     self._center_font = gui_app.font(FontWeight.BOLD)
     self._side_font = gui_app.font(FontWeight.ROMAN)
@@ -49,7 +50,7 @@ class SpeedScroller(Widget):
 
   def show_event(self):
     super().show_event()
-    self._options, self._locked_idx = get_speed_options()
+    self._options, self._locked_idx = self._get_options()
     self._center_widths = [measure_text_cached(self._center_font, str(option), CENTER_FONT_SIZE,
                                                CENTER_LETTER_SPACING * CENTER_FONT_SIZE * FONT_SCALE).x for option in self._options]
     self._side_widths = [measure_text_cached(self._side_font, str(option), SIDE_FONT_SIZE,
@@ -62,8 +63,7 @@ class SpeedScroller(Widget):
 
   def _lock(self, idx: int):
     self._locked_idx = self._clamp_index(idx)
-    set_initial_cruise_speed(self._options[self._locked_idx])
-    self._change_callback()
+    self._set_option(self._options[self._locked_idx])
 
   def _update_state(self):
     super()._update_state()
@@ -127,11 +127,11 @@ class SpeedScroller(Widget):
     rl.draw_rectangle_gradient_h(int(self._rect.x + self._rect.width - 100), int(self._rect.y), 100, int(self._rect.height), rl.BLANK, rl.BLACK)
 
 
-class InitialCruiseSpeedPicker(BigDialogBase):
-  def __init__(self, change_callback: Callable[[], None]):
+class SpeedPicker(BigDialogBase):
+  def __init__(self, get_options: Callable[[], tuple[list[int], int]], set_option: Callable[[int], None]):
     super().__init__()
     self._unit_label = self._child(UnifiedLabel("", 36, FontWeight.BOLD, LABEL_COLOR, alignment=TextAlignment.CENTER, letter_spacing=-0.03))
-    self._speed_scroller = self._child(SpeedScroller(change_callback))
+    self._speed_scroller = self._child(SpeedScroller(get_options, set_option))
     self._speed_scroller.set_enabled(lambda: self.enabled and not self.is_dismissing)
 
   def show_event(self):
@@ -143,19 +143,39 @@ class InitialCruiseSpeedPicker(BigDialogBase):
     self._unit_label.render(rl.Rectangle(self._rect.x, self._rect.y + 166, self._rect.width, self._rect.height - 166))
 
 
-class InitialCruiseSpeedButton(BigButton):
-  def __init__(self):
-    super().__init__("initial max speed", " ", description="Max speed when engaging openpilot.\n" +
-                                                           "If you are already driving faster, your current speed is used.\n" +
-                                                           "Resume restores the previous max speed.",
-                     icon=gui_app.texture("icons_mici/longitudinal/speed_dial.png", 75, 64))
-    self._picker = InitialCruiseSpeedPicker(self.refresh)
+class SpeedButton(BigButton):
+  """A speed setting, picked in display units"""
+  def __init__(self, text: str, get_options: Callable[[], tuple[list[int], int]], set_option: Callable[[int], None], **kwargs):
+    super().__init__(text, " ", **kwargs)
+    self._get_options = get_options
+    self._set_option = set_option
+    self._picker = SpeedPicker(get_options, self._set)
     self.set_click_callback(lambda: gui_app.push_widget(self._picker))
+    self.refresh()
+
+  def _set(self, option: int):
+    self._set_option(option)
     self.refresh()
 
   def _get_label_font_size(self):
     return 42
 
   def refresh(self):
-    options, idx = get_speed_options()
+    options, idx = self._get_options()
     self.set_value(f"{options[idx]} " + (tr("kph") if ui_state.is_metric else tr("mph")))
+
+
+class InitialCruiseSpeedButton(SpeedButton):
+  def __init__(self):
+    super().__init__("initial max speed", get_speed_options, set_initial_cruise_speed,
+                     description="Max speed when engaging openpilot.\n" +
+                                 "If you are already driving faster, your current speed is used.\n" +
+                                 "Resume restores the previous max speed.",
+                     icon=gui_app.texture("icons_mici/longitudinal/speed_dial.png", 75, 64))
+
+
+class SpeedLimitOffsetButton(SpeedButton):
+  def __init__(self):
+    super().__init__("speed limit offset", get_offset_options, set_speed_limit_offset,
+                     description="How far over the speed limit to set the max speed.",
+                     icon=gui_app.texture("icons_mici/longitudinal/speed_dial.png", 75, 64))

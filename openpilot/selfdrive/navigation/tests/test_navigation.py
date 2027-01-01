@@ -20,6 +20,7 @@ import numpy as np
 import requests
 
 import openpilot.cereal.messaging as messaging
+from openpilot.common.constants import CV
 from openpilot.common.prefix import OpenpilotPrefix
 from openpilot.common.transformations.model import get_warp_matrix
 from openpilot.selfdrive.modeld.helpers import model_nav_heading_half_window, model_nav_mode, read_model_metadata
@@ -347,6 +348,16 @@ class TestRouteEngine(NavdCase):
     self.engine.last_position = (0.001, 0)  # at the maneuver
     self.engine.send_instruction()
     self.assertAlmostEqual(self.last_message('navInstruction').navInstruction.maneuverDistance, 0, delta=0.01)
+
+  def test_speed_limits(self):
+    leg = self.response.json.return_value['routes'][0]['legs'][0]
+    leg['annotation'] = {'maxspeed': [{'speed': 55, 'unit': 'mph'}, {'unknown': True}, {'speed': 50, 'unit': 'km/h'}]}  # one per pair of coordinates
+    self.load_route()
+    for longitude, limit in ((0.0002, 55 * CV.MPH_TO_MS), (0.0007, 0), (0.00101, 50 * CV.KPH_TO_MS), (0.0015, 50 * CV.KPH_TO_MS)):
+      with self.subTest(longitude=longitude):
+        self.engine.last_position = (longitude, 0)
+        self.engine.send_instruction()
+        self.assertAlmostEqual(self.last_message('navInstruction').navInstruction.speedLimit, limit, places=4)
 
   def test_banner_selection(self):
     banners = [{'distanceAlongGeometry': 100, 'primary': {'text': 'Turn right', 'type': 'turn', 'modifier': 'right'}},

@@ -4,9 +4,13 @@ import numpy as np
 from openpilot.common.test import OpenpilotTestCase
 from openpilot.common.parameterized import parameterized_class
 from openpilot.cereal import log
-from openpilot.selfdrive.car.cruise import VCruiseHelper, V_CRUISE_MIN, V_CRUISE_MAX, V_CRUISE_INITIAL, IMPERIAL_INCREMENT
+from openpilot.selfdrive.car.cruise import (
+  CRUISE_LONG_PRESS, IMPERIAL_INCREMENT, LIMIT_DRIVER_TIME, LIMIT_FORGET_TIME, LIMIT_OFFER_TIME, V_CRUISE_INITIAL, V_CRUISE_MAX, V_CRUISE_MIN,
+  VCruiseHelper, get_speed_limit_target,
+)
 from opendbc.car.structs import car
 from openpilot.common.constants import CV
+from openpilot.common.realtime import DT_CTRL
 from openpilot.selfdrive.test.longitudinal_maneuvers.maneuver import Maneuver
 
 ButtonEvent = car.CarState.ButtonEvent
@@ -151,3 +155,165 @@ class TestVCruiseHelper(OpenpilotTestCase):
       self.enable(float(v_ego))
       assert V_CRUISE_INITIAL <= self.v_cruise_helper.v_cruise_kph <= V_CRUISE_MAX
       assert self.v_cruise_helper.v_cruise_initialized
+
+
+class TestSpeedLimit(OpenpilotTestCase):
+  """Speeds here are in mph"""
+  def setup_method(self):
+    self.helper = VCruiseHelper(car.CarParams(pcmCruise=False))
+    self.enabled = False
+    self.offset = 0
+    self.drive(1)
+
+  def drive(self, seconds, limit=0, v_ego=0, button=None, pressed=False):
+    for i in range(round(seconds / DT_CTRL)):
+      CS = car.CarState(cruiseState={"available": True}, vEgo=v_ego * CV.MPH_TO_MS)
+      if button is not None and i == 0:
+        CS.buttonEvents = [ButtonEvent(type=button, pressed=pressed)]
+      self.helper.update_speed_limit(None if self.offset is None else
+                                     get_speed_limit_target(limit * CV.MPH_TO_MS, round(self.offset * CV.MPH_TO_KPH), is_metric=False))
+      self.helper.update_v_cruise(CS, enabled=self.enabled, is_metric=False)
+
+  def engage(self, limit=0, v_ego=0, button=ButtonType.decelCruise):
+    self.enabled = True
+    self.drive(DT_CTRL, limit, v_ego)
+    self.helper.initialize_v_cruise(car.CarState(vEgo=v_ego * CV.MPH_TO_MS, buttonEvents=[ButtonEvent(type=button, pressed=False)]), V_CRUISE_INITIAL)
+
+  def disengage(self, limit=0, seconds=10.):
+    self.enabled = False
+    self.drive(seconds, limit)
+
+  def press(self, button, limit, seconds=0.1):
+    self.drive(seconds, limit, button=button, pressed=True)
+    self.drive(DT_CTRL, limit, button=button)
+
+  @property
+  def set_speed(self):
+    return round(self.helper.v_cruise_kph * CV.KPH_TO_MPH)
+
+  @property
+  def offer(self):
+    return round(self.helper.speed_limit.offer * CV.KPH_TO_MPH)
+
+  def test_target(self):
+    for mph in range(5, 85, 5):
+      assert round(get_speed_limit_target(mph * CV.MPH_TO_MS, 0, False) * CV.KPH_TO_MPH) == mph
+      assert round(get_speed_limit_target(mph * CV.MPH_TO_MS, 8, False) * CV.KPH_TO_MPH) == mph + 5
+    for kph in range(10, 145, 10):
+      assert get_speed_limit_target(kph * CV.KPH_TO_MS, 5, True) == kph + 5
+    assert get_speed_limit_target(0, 8, False) == 0
+
+  def test_follows_limits(self):
+    self.drive(10, 70)
+    self.engage(70, v_ego=62)
+    assert self.set_speed == 70
+    for limit in (55, 65, 45, 65, 70):
+      self.drive(0.5, limit)
+      assert self.set_speed != limit  # it has to stay a moment
+      self.drive(1, limit)
+      assert self.set_speed == limit
+      self.drive(30, 0)  # no sign
+      assert self.set_speed == limit
+      assert self.offer == 0
+
+  def test_offset(self):
+    self.offset = 5
+    self.drive(10, 70)
+    self.engage(70, v_ego=70)
+    assert self.set_speed == 75
+    self.drive(2, 55)
+    assert self.set_speed == 60
+
+  def test_driver_change_holds_until_next_limit(self):
+    self.drive(10, 70)
+    self.engage(70, v_ego=70)
+    self.press(ButtonType.accelCruise, 70)
+    self.press(ButtonType.accelCruise, 70)
+    assert self.set_speed == 72
+    self.drive(60, 70)
+    self.drive(LIMIT_FORGET_TIME - 1, 0)  # a gap is not a new limit
+    self.drive(60, 70)
+    assert self.set_speed == 72
+    self.drive(2, 65)
+    assert self.set_speed == 65
+
+    # the driver sees the sign first
+    self.press(ButtonType.accelCruise, 65, seconds=0.8)
+    self.press(ButtonType.accelCruise, 65)
+    self.press(ButtonType.accelCruise, 65)
+    assert self.set_speed == 72
+    self.drive(2, 70)
+    assert self.set_speed == 72
+    self.drive(60, 70)
+    assert self.set_speed == 72
+
+    # any other press isn't about the sign
+    self.press(ButtonType.accelCruise, 70)
+    self.drive(2, 55)
+    assert self.set_speed == 55
+    self.press(ButtonType.accelCruise, 55)
+    self.drive(LIMIT_DRIVER_TIME, 55)
+    self.drive(2, 60)
+    assert self.set_speed == 60
+
+  def test_engage(self):
+    for limit, v_ego, set_speed, offer in ((70, 60, 70, 0), (70, 76, 76, 0), (35, 30, 35, 0), (20, 10, 20, 0),
+                                           (70, 30, 30, 70), (70, 0, 25, 70), (25, 60, 60, 25), (0, 50, 50, 0), (0, 0, 25, 0)):
+      with self.subTest(limit=limit, v_ego=v_ego):
+        self.disengage(0)
+        self.drive(10, limit)
+        self.engage(limit, v_ego)
+        self.drive(2, limit, v_ego)
+        assert (self.set_speed, self.offer) == (set_speed, offer)
+
+  def test_resume(self):
+    self.drive(10, 70)
+    self.engage(70, v_ego=70)
+    self.press(ButtonType.accelCruise, 70)
+    self.disengage(70)
+    self.engage(70, v_ego=65, button=ButtonType.accelCruise)
+    assert self.set_speed == 71
+    self.disengage(45)  # not the speed of the road before
+    self.engage(45, v_ego=40, button=ButtonType.accelCruise)
+    assert self.set_speed == 45
+
+  def test_far_limit_waits_for_the_driver(self):
+    down, up = ButtonType.decelCruise, ButtonType.accelCruise
+    hold = CRUISE_LONG_PRESS * DT_CTRL + 0.1
+    self.drive(10, 70)
+    self.engage(70, v_ego=70)
+    self.drive(3, 25)
+    assert (self.set_speed, self.offer) == (70, 25)
+    self.press(down, 25)  # as always
+    assert (self.set_speed, self.offer) == (69, 25)
+    self.press(down, 25, seconds=3 * hold)  # once, for as long as it is held
+    assert (self.set_speed, self.offer) == (25, 0)
+    self.press(up, 25, seconds=hold)
+    assert self.set_speed == 30
+
+    self.drive(3, 65)
+    assert (self.set_speed, self.offer) == (30, 65)
+    self.press(down, 65, seconds=hold)  # away from it
+    assert (self.set_speed, self.offer) == (25, 65)
+    self.drive(LIMIT_OFFER_TIME, 65)
+    assert (self.set_speed, self.offer) == (25, 0)
+    self.press(up, 65, seconds=hold)
+    assert self.set_speed == 30
+
+    self.drive(1.5, 70, button=up, pressed=True)  # held since before the offer
+    self.drive(DT_CTRL, 70, button=up)
+    assert self.set_speed < 50
+
+  def test_off(self):
+    self.offset = None
+    self.drive(10, 70)
+    self.engage(70, v_ego=50)
+    self.drive(10, 55)
+    assert (self.set_speed, self.offer) == (50, 0)
+    self.offset = 0  # turned on while driving
+    self.drive(2, 55)
+    assert self.set_speed == 55
+    self.drive(2, 25)
+    self.offset = None
+    self.drive(1, 25)
+    assert self.offer == 0

@@ -7,6 +7,7 @@ import numpy as np
 import requests
 
 import openpilot.cereal.messaging as messaging
+from openpilot.common.constants import CV
 from openpilot.common.params import Params
 from openpilot.common.realtime import Ratekeeper
 from openpilot.common.swaglog import cloudlog
@@ -27,6 +28,15 @@ RESUME_TIME = 3 * 60 * 60  # seconds a stored route is as good as a new one, aft
 STOP_RADIUS = 150.0  # meters from the destination where a parked car is at it, as in its parking lot
 STOP_LEAVE_DISTANCE = 250.0  # meters from the destination, driving on from there
 STOP_TIME = 30.0  # seconds standing still at the destination, longer than at most lights
+
+
+def set_speed_limits(steps: list[dict], maxspeed: list[dict]):
+  """Add the limit in m/s from each coordinate of each step to the next, 0 if it is not known. They come for the whole leg."""
+  first = 0
+  for step in steps:
+    count = len(step['geometry']['coordinates'])
+    step['speedLimits'] = [(m.get('speed') or 0) * (CV.MPH_TO_MS if m.get('unit') == 'mph' else CV.KPH_TO_MS) for m in maxspeed[first:first + count]]
+    first += count - 1  # a step starts with the last coordinate of the one before
 
 
 def set_banner(instruction, banners, distance_to_maneuver, exits=''):
@@ -201,6 +211,7 @@ class RouteEngine:
       'steps': 'true',
       'banner_instructions': 'true',
       'alternatives': 'false',
+      'annotations': 'maxspeed',
       'language': lang,
     }
     if self.last_bearing is not None:
@@ -214,7 +225,9 @@ class RouteEngine:
         cloudlog.event("API request failed", status_code=resp.status_code, text=resp.text, error=True)
       resp.raise_for_status()
 
-      steps = resp.json()['routes'][0]['legs'][0]['steps']
+      leg = resp.json()['routes'][0]['legs'][0]
+      steps = leg['steps']
+      set_speed_limits(steps, (leg.get('annotation') or {}).get('maxspeed') or [])
       self.set_route(steps)
       self.nav_destination = destination
       self.lost = False
@@ -301,6 +314,13 @@ class RouteEngine:
     msg.navInstruction.maneuverDistance = distance_to_maneuver_along_geometry
     following = self.route[self.step_idx + 1] if self.step_idx + 1 < len(self.route) else {}
     set_banner(msg.navInstruction, banner_step['bannerInstructions'], distance_to_maneuver_along_geometry, following.get('exits') or '')
+
+    # Limit on the part of the step the car is on
+    limits = step.get('speedLimits') or []
+    first = sum(len(g) for g in self.route_geometry[:self.step_idx])
+    along = int(np.searchsorted(self.tracker.distance[first:first + len(limits)], progress, side='right')) - 1
+    if 0 <= along < len(limits):
+      msg.navInstruction.speedLimit = limits[along]
 
     # Total remaining distance and time: the rest of this step, then every step after it
     step_len = step_end - step_start

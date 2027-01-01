@@ -34,6 +34,7 @@ class FontSizes:
   max_speed: int = 36
   set_speed: int = 112
   personality: int = 72
+  speed_limit: int = 64
 
 
 @dataclass(frozen=True)
@@ -45,6 +46,10 @@ class Colors:
 FONT_SIZES = FontSizes()
 COLORS = Colors()
 SHADOW_PAD = 3 * SHADOW_SIGMA
+SIGN_HEIGHT = 92
+SIGN_GAP = 18  # from the set speed
+SIGN_MARGIN = 10  # to the edge of the view
+SIGN_RED = (200, 16, 30)
 _text_shadows: dict[tuple, np.ndarray] = {}
 
 
@@ -91,6 +96,9 @@ class HudRenderer(Widget):
     self.is_cruise_available: bool = True
     self.set_speed: float = SET_SPEED_NA
     self._set_speed_changed_time: float = 0
+    self._speed_limit: int = 0  # in display units, 0 when there is none
+    self._sign_speed: int = 0  # the last one, for its fade out
+    self._speed_limit_offer: float = 0  # kph
     self._personality = ''
     self._show_personality = False
     self.speed: float = 0.0
@@ -120,6 +128,7 @@ class HudRenderer(Widget):
 
     self._set_speed_alpha_filter = FirstOrderFilter(0.0, 0.1, 1 / gui_app.target_fps)
     self._set_speed_alpha = 0.0
+    self._sign_alpha_filter = FirstOrderFilter(0.0, 0.1, 1 / gui_app.target_fps)
     self._personality_alpha_filter = FirstOrderFilter(0.0, 0.1, 1 / gui_app.target_fps)
     self._chestnut_alpha_filter = FirstOrderFilter(0.0, 0.1, 1 / gui_app.target_fps)
 
@@ -159,6 +168,14 @@ class HudRenderer(Widget):
     if (set_speed != self.set_speed and engaged) or (engaged and not self._engaged):
       self._set_speed_changed_time = rl.get_time()
       self._show_personality = False
+    speed_conversion = CV.MS_TO_KPH if ui_state.is_metric else CV.MS_TO_MPH
+    speed_limit = round(car_state.speedLimit * speed_conversion) if ui_state.match_speed_limit else 0
+    if speed_limit != self._speed_limit and speed_limit > 0 and engaged:
+      self._set_speed_changed_time = rl.get_time()
+      self._show_personality = False
+    self._speed_limit = speed_limit
+    self._sign_speed = speed_limit or self._sign_speed
+    self._speed_limit_offer = car_state.vCruiseSpeedLimit if engaged else 0
     if self._engaged and not engaged:
       self._set_speed_changed_time = 0
     if engaged != self._engaged:
@@ -171,7 +188,6 @@ class HudRenderer(Widget):
     v_ego_cluster = car_state.vEgoCluster
     self.v_ego_cluster_seen = self.v_ego_cluster_seen or v_ego_cluster != 0.0
     v_ego = v_ego_cluster if self.v_ego_cluster_seen else car_state.vEgo
-    speed_conversion = CV.MS_TO_KPH if ui_state.is_metric else CV.MS_TO_MPH
     self.speed = max(0.0, v_ego * speed_conversion)
 
   def _render(self, rect: rl.Rectangle) -> None:
@@ -236,7 +252,8 @@ class HudRenderer(Widget):
 
   def _draw_set_speed(self, rect: rl.Rectangle) -> None:
     """Draw the MAX speed indicator box."""
-    visible = 0 < rl.get_time() - self._set_speed_changed_time < SET_SPEED_PERSISTENCE and self._can_draw_top_icons
+    visible = (0 < rl.get_time() - self._set_speed_changed_time < SET_SPEED_PERSISTENCE or self._speed_limit_offer > 0) and self._can_draw_top_icons
+    sign_alpha = self._sign_alpha_filter.update(self._speed_limit > 0)
     engaged = 1 - self._status.weight(UIStatus.DISENGAGED)
     alpha = self._set_speed_alpha_filter.update(visible and not self._show_personality) * engaged
     personality_alpha = self._personality_alpha_filter.update(visible and self._show_personality)
@@ -256,8 +273,42 @@ class HudRenderer(Widget):
       set_speed *= KM_TO_MILE
 
     set_speed_text = CRUISE_DISABLED_CHAR if not self.is_cruise_set else str(round(set_speed))
-    _draw_text(self._font_display, set_speed_text, rl.Vector2(x + 13 + 4, y + 3 - 8 - 3 + 4), FONT_SIZES.set_speed, alpha, rect)
-    _draw_text(self._font_semi_bold, tr("MAX"), rl.Vector2(x + 25, y + FONT_SIZES.set_speed - 7 + 4), FONT_SIZES.max_speed, alpha, rect)
+    show_sign = sign_alpha * alpha > 1e-2
+    size = FONT_SIZES.set_speed
+    width = measure_text_cached(self._font_display, set_speed_text, size).x
+    if show_sign:
+      sign_text = str(self._sign_speed)
+      sign_size = FONT_SIZES.speed_limit if not ui_state.is_metric else 52 if len(sign_text) < 3 else 42
+      sign_text_size = measure_text_cached(self._font_bold, sign_text, sign_size)
+      sign_width = SIGN_HEIGHT if ui_state.is_metric else sign_text_size.x + 22
+      # three digits don't fit next to the sign when navigation takes half the view
+      size = int(size * min(1, (rect.width - 17 - SIGN_GAP - sign_width - SIGN_MARGIN) / width))
+      width *= size / FONT_SIZES.set_speed
+
+    label_y = y + FONT_SIZES.set_speed - 7 + 4
+    _draw_text(self._font_display, set_speed_text, rl.Vector2(x + 13 + 4, y + 3 - 8 - 3 + 4 + (FONT_SIZES.set_speed - size) * 0.6), size, alpha, rect)
+    _draw_text(self._font_semi_bold, tr("MAX"), rl.Vector2(x + 25, label_y), FONT_SIZES.max_speed, alpha, rect)
+    if not show_sign:
+      return
+
+    # the limit, on a sign as in countries with these units
+    alpha *= sign_alpha
+    sign = rl.Rectangle(x + 17 + width + SIGN_GAP, y + 16, sign_width, SIGN_HEIGHT)
+    white, black = rl.Color(255, 255, 255, int(255 * alpha)), rl.Color(0, 0, 0, int(255 * alpha))
+    if ui_state.is_metric:
+      center = rl.Vector2(sign.x + sign.width / 2, sign.y + sign.height / 2)
+      rl.draw_circle_v(center, SIGN_HEIGHT / 2, rl.Color(*SIGN_RED, int(255 * alpha)))
+      rl.draw_circle_v(center, SIGN_HEIGHT / 2 - 9, white)
+    else:
+      rl.draw_rectangle_rounded(sign, 0.25, 10, white)
+      rl.draw_rectangle_rounded_lines_ex(rl.Rectangle(sign.x + 7, sign.y + 7, sign.width - 14, sign.height - 14), 0.2, 10, 3, black)
+    rl.draw_text_ex(self._font_bold, sign_text, rl.Vector2(sign.x + (sign.width - sign_text_size.x) / 2, sign.y + (sign.height - sign_text_size.y) / 2),
+                    sign_size, 0, black)
+
+    # a limit far from the set speed waits for the driver to hold a button
+    label = tr("LIMIT") if not self._speed_limit_offer else tr("hold +") if self._speed_limit_offer > self.set_speed else tr("hold –")
+    label_width = measure_text_cached(self._font_semi_bold, label, FONT_SIZES.max_speed).x
+    _draw_text(self._font_semi_bold, label, rl.Vector2(sign.x + (sign.width - label_width) / 2, label_y), FONT_SIZES.max_speed, alpha, rect)
 
   def _draw_current_speed(self, rect: rl.Rectangle) -> None:
     """Draw the current vehicle speed and unit."""
