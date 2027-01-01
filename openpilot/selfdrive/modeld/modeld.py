@@ -271,7 +271,7 @@ class ModelState:
     return {k: model_outputs[np.newaxis, v] for k,v in output_slices.items()}
 
   def run(self, bufs: Mapping[str, VisionBuf | np.ndarray], transforms: dict[str, np.ndarray],
-          inputs: dict[str, np.ndarray], after_enqueue: Callable[[], None] | None = None) -> dict[str, np.ndarray]:
+          inputs: dict[str, np.ndarray], after_enqueue: Callable[[], None] | None = None) -> dict[str, np.ndarray] | None:
     if self.zero_copy_warp:
       for i, key in enumerate(self.vision_input_names):
         buf = bufs[key]
@@ -318,8 +318,12 @@ class ModelState:
     if after_enqueue is not None:
       after_enqueue()
     model_output = self.copy_outputs().numpy()[0]
-    if self.chestnut and not np.all(np.isfinite(model_output)):
-      raise RuntimeError("model output not finite")
+    if not np.all(np.isfinite(model_output)):
+      if self.chestnut:
+        raise RuntimeError("model output not finite")
+      # without the states of this frame the next one starts from good ones. they, and the smoothing of the action, would keep a nan
+      cloudlog.error("model output not finite, dropping the frame")
+      return None
     for name, next_name in self.state_pairs.items():
       self.input_queues[name], self.outputs[next_name] = self.outputs[next_name], self.input_queues[name]
     outputs_dict = self.parser.parse_outputs(self.slice_outputs(model_output, self.output_slices))
