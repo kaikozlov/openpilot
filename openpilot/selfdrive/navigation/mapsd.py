@@ -27,6 +27,7 @@ GearShifter = car.CarState.GearShifter
 
 RETRY_SECONDS = 10
 RELOCATE_SECONDS = 10  # off the route
+ROUTE_TIMEOUT = 60  # seconds without a word from navd, which can wait that long for a new route without service
 PREFETCH_DISTANCE = 20000  # meters of route
 MODEL_MAP_PERIOD = 4  # updates from one model_map to the next: the model reads them at 5 Hz, and they take longer to draw
 MODEL_MAP_LEAD = 0.1  # seconds, half of that
@@ -159,6 +160,9 @@ class MapsD:
         self.start_route()
         self.changes = model_map.road_changes(sm['navRoute'].maneuvers, self.tracker.distance) if self.tracker is not None else []
         self.prefetched = False
+    elif self.tracker is not None and time.monotonic() - sm.recv_time['navRoute'] > ROUTE_TIMEOUT:
+      self.route = np.empty((0, 2))  # it may have been changed or ended since
+      self.start_route()
     self.v_ego = sm['carState'].vEgo
     self.driven.update(self.v_ego)
     now = time.monotonic()

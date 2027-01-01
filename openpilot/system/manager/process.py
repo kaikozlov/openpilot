@@ -15,6 +15,8 @@ from openpilot.common.basedir import BASEDIR
 from openpilot.common.params import Params
 from openpilot.common.swaglog import cloudlog
 
+RESTART_PERIOD = 10.  # seconds from one start to the next, for a process that keeps crashing
+
 
 def launcher(proc: str, name: str) -> None:
   try:
@@ -61,6 +63,8 @@ class ManagerProcess(ABC):
   enabled = True
   name = ""
   shutting_down = False
+  restart_if_crash = False
+  started_at = 0.
 
   @abstractmethod
   def start(self) -> None:
@@ -156,16 +160,21 @@ class NativeProcess(ManagerProcess):
 class PythonProcess(ManagerProcess):
   launcher: Callable[..., None]
 
-  def __init__(self, name, module, should_run, enabled=True):
+  def __init__(self, name, module, should_run, enabled=True, restart_if_crash=False):
     self.name = name
     self.module = module
     self.should_run = should_run
     self.enabled = enabled
+    self.restart_if_crash = restart_if_crash
     self.launcher = launcher
 
   def start(self) -> None:
     # In case we only tried a non blocking stop we need to stop it before restarting
     if self.shutting_down:
+      self.stop()
+
+    if self.restart_if_crash and self.proc is not None and self.proc.exitcode is not None and time.monotonic() - self.started_at > RESTART_PERIOD:
+      cloudlog.event("process_restarted", name=self.name, exitcode=self.proc.exitcode, error=True)
       self.stop()
 
     if self.proc is not None:
@@ -174,6 +183,7 @@ class PythonProcess(ManagerProcess):
     cloudlog.info(f"starting python {self.module}")
     self.proc = Process(name=self.name, target=self.launcher, args=(self.module, self.name))
     self.proc.start()
+    self.started_at = time.monotonic()
     self.shutting_down = False
 
 

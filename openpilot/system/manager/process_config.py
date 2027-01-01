@@ -89,9 +89,9 @@ procs = [
   PythonProcess("timed", "openpilot.system.timed", always_run, enabled=not PC),
 
   PythonProcess("modeld", "openpilot.selfdrive.modeld.modeld", only_onroad),
-  PythonProcess("navd", "openpilot.selfdrive.navigation.navd", navigation),
-  PythonProcess("mapsd", "openpilot.selfdrive.navigation.mapsd", navigation),
-  PythonProcess("widemapd", "openpilot.selfdrive.navigation.widemapd", navigation),
+  PythonProcess("navd", "openpilot.selfdrive.navigation.navd", navigation, restart_if_crash=True),
+  PythonProcess("mapsd", "openpilot.selfdrive.navigation.mapsd", navigation, restart_if_crash=True),
+  PythonProcess("widemapd", "openpilot.selfdrive.navigation.widemapd", navigation, restart_if_crash=True),
   PythonProcess("dmonitoringmodeld", "openpilot.selfdrive.modeld.dmonitoringmodeld", driverview, enabled=(WEBCAM or not PC)),
 
   PythonProcess("sensord", "openpilot.system.sensord.sensord", only_onroad, enabled=not PC),

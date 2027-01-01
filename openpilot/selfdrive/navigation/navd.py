@@ -23,6 +23,7 @@ REROUTE_TIME_MIN = 1.0  # seconds continuously off-route before triggering a rer
 ROUTE_RESEND_PERIOD = 10.0  # seconds; a restarted mapsd gets the route within this
 START_RESEND_PERIOD = 2.0  # seconds, for as long as mapsd can be starting
 START_TIME = 30.0  # seconds
+MAX_ROUTE_POINTS = 80000  # what fits in the queue of navRoute. one that doesn't aborts the process
 RECOMPUTE_HOLD = 10.0  # seconds between route requests to one destination
 RESUME_TIME = 3 * 60 * 60  # seconds a stored route is as good as a new one, after a stop on the way
 STOP_RADIUS = 150.0  # meters from the destination where a parked car is at it, as in its parking lot
@@ -123,6 +124,8 @@ class RouteEngine:
     self.stopped_at = None  # the destination the car stood at
 
   def set_route(self, steps: list[dict], time_zone: str = ''):
+    if sum(len(step['geometry']['coordinates']) for step in steps) > MAX_ROUTE_POINTS:
+      raise ValueError('Route too long')
     self.route = steps
     self.time_zone = time_zone
     self.route_geometry = [np.array(step['geometry']['coordinates'], dtype=np.float64).reshape((-1, 2)) for step in self.route]

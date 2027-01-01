@@ -28,10 +28,10 @@ from openpilot.selfdrive.modeld.modeld import gate_nav_inputs, wide_calib_from_m
 from openpilot.selfdrive.navigation import model_map
 from openpilot.selfdrive.navigation.helpers import GPS_DELAY, CarCourse, DrivenDistance
 from openpilot.selfdrive.navigation.map_view import MANEUVER_COLOR, ROUTE_COLOR, map_view, road_colors
-from openpilot.selfdrive.navigation.mapsd import MODEL_MAP_PERIOD, PREFETCH_DISTANCE, RELOCATE_SECONDS, MapsD, split_route
+from openpilot.selfdrive.navigation.mapsd import MODEL_MAP_PERIOD, PREFETCH_DISTANCE, RELOCATE_SECONDS, ROUTE_TIMEOUT, MapsD, split_route
 from openpilot.selfdrive.navigation.navd import (
-  MANEUVER_TRANSITION_THRESHOLD, RECOMPUTE_HOLD, REROUTE_TIME_MIN, RESUME_TIME, ROUTE_RESEND_PERIOD, START_RESEND_PERIOD, START_TIME, STOP_TIME,
-  UPDATE_FREQ, RouteEngine, set_banner,
+  MANEUVER_TRANSITION_THRESHOLD, MAX_ROUTE_POINTS, RECOMPUTE_HOLD, REROUTE_TIME_MIN, RESUME_TIME, ROUTE_RESEND_PERIOD, START_RESEND_PERIOD,
+  START_TIME, STOP_TIME, UPDATE_FREQ, RouteEngine, set_banner,
 )
 from openpilot.selfdrive.navigation.pmtiles import PMTiles, decode_directory, tile_id
 from openpilot.selfdrive.navigation.renderer import (
@@ -436,6 +436,24 @@ class TestRouteEngine(NavdCase):
     self.now += ROUTE_RESEND_PERIOD  # then periodically in seconds, regardless of update frequency
     self.engine.update()
     self.assertEqual(sent(), 4)
+
+  def test_longest_route(self):
+    """One that doesn't fit in the queue aborts navd, and again after each restart."""
+    def steps(points):
+      coordinates = [[i * 1e-3, 0] for i in range(points // 400)]
+      return [{'geometry': {'coordinates': coordinates}, 'maneuver': {'type': 'roundabout turn', 'modifier': 'slight right'}}] * 400
+
+    with OpenpilotPrefix():
+      self.engine.pm = messaging.PubMaster(['navRoute'])
+      sm = messaging.SubMaster(['navRoute'])
+      self.engine.set_route(steps(MAX_ROUTE_POINTS))
+      for _ in range(5):
+        self.engine.send_route()
+        sm.update(1000)
+        self.assertEqual(len(sm['navRoute'].coordinates), MAX_ROUTE_POINTS)
+    with self.assertRaises(ValueError):
+      self.engine.set_route(steps(MAX_ROUTE_POINTS + 400))
+    self.assertEqual(len(self.engine.route_geometry[0]), MAX_ROUTE_POINTS // 400)  # the one before stays
 
   def test_maneuvers_and_rerouting(self):
     self.assertGreaterEqual(UPDATE_FREQ, 5.0)
@@ -926,6 +944,7 @@ class TestModelMap(unittest.TestCase):
     self.messages = {'navRoute': route, 'gpsLocation': SimpleNamespace(hasFix=False), 'gpsLocationExternal': self.gps, 'carState': self.car,
                      'deviceMotion': SimpleNamespace(angularVelocityDevice=self.yaw)}
     self.first = True
+    self.route_age = 0  # seconds
 
   def step(self, x=0.0, y=0.0, bearing=0.0, speed=10.0):
     """One GPS fix at a position in meters, and the frame after it."""
@@ -936,7 +955,7 @@ class TestModelMap(unittest.TestCase):
       if i == 0:
         fix_time = self.clock.return_value
       sm = MagicMock(updated={'navRoute': self.first}, valid=dict.fromkeys(self.messages, True), services=[],
-                     recv_time=dict.fromkeys(self.messages, fix_time), logMonoTime=dict.fromkeys(self.messages, 7))
+                     recv_time=dict.fromkeys(self.messages, fix_time) | {'navRoute': fix_time - self.route_age}, logMonoTime=dict.fromkeys(self.messages, 7))
       sm.__getitem__.side_effect = self.messages.__getitem__
       self.first = False
       frames.append(self.mapsd.update(sm))
@@ -969,6 +988,13 @@ class TestModelMap(unittest.TestCase):
     self.assertLess(map_view(model_map.pack(picture, numbers).tobytes(), detail=0.0).image[250, 128, 0], view.image[250, 128, 0] / 2)
     self.assertEqual([change[1:] for change in view.changes], [('turn', 1), ('arrive', 0)])
     self.assertAlmostEqual(view.changes[0][0], turn[12] * 1000, places=2)
+
+  def test_navd_is_gone(self):
+    self.assertTrue(self.step()[2])
+    self.route_age = ROUTE_TIMEOUT + 1
+    self.assertFalse(self.step()[2])
+    self.route_age, self.first = 0, True
+    self.assertTrue(self.step()[2])
 
   def test_wide_map(self):
     wide_map = WideMap()
