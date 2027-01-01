@@ -21,6 +21,11 @@ def can_arm() -> bool:
   return has_oracle() and ui_state.is_offroad() and not ui_state.engaged
 
 
+def can_arm_by_hand() -> bool:
+  """Auto-arm already holds the panda for the next start."""
+  return can_arm() and not ui_state.auto_arm
+
+
 class Tss3OracleBringupPage(NavScroller):
   """Native comma-four page for the TSS3 RAM-oracle startup flow."""
 

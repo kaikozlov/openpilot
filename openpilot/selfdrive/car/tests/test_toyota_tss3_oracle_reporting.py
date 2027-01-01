@@ -1,10 +1,13 @@
 import io
 import json
 import tempfile
+import threading
+import time
 import unittest
 from pathlib import Path
 from unittest.mock import Mock, patch
 
+from openpilot.cereal import log
 from openpilot.selfdrive.car import toyota_tss3_oracle_auto as auto
 from openpilot.selfdrive.car.toyota_tss3_oracle_status import STATUS_SCHEMA, OracleStatus
 from openpilot.selfdrive.ui.mici.layouts.settings import developer
@@ -13,9 +16,6 @@ from openpilot.selfdrive.ui.tss3_oracle_runner import (
   Tss3OracleRunner,
   request_cooperative_cancel,
 )
-
-
-NATIVE_CATCH_SCHEMA = "tss3-oracle-native-catch-v1"
 
 
 def status_row(**overrides):
@@ -124,54 +124,52 @@ class TestOracleLifecycleGuards(unittest.TestCase):
       request_cooperative_cancel(run_dir)
       self.assertEqual((run_dir / CANCEL_FILENAME).read_text(encoding="utf-8"), "cancel\n")
 
-  def test_native_catch_marker_is_claimed_exactly_once(self):
-    marker = {
-      "schema": NATIVE_CATCH_SCHEMA,
-      "target": "TOYOTA_CAMRY_TSS3",
-      "verdict": "programming_request_sent_after_exact_50_03",
-      "pandad_wrapper_pid": 123,
-      "ignition_monotonic_ns": 10,
-      "first_extended_tx_monotonic_ns": 20,
-      "positive_extended_monotonic_ns": 40,
-      "positive_extended_frame_hex": "065003003201f400",
-    }
+
+class TestAutoArm(unittest.TestCase):
+  def test_arms_only_while_off_and_awake(self):
+    state = auto.OffButAwake()
+    # ignition, frames received so far, arm
+    for ignition, rx_cnt, expected in ((False, 100, False),  # one reading can't tell
+                                       (False, 100, False),  # asleep
+                                       (False, 104, True),   # woke up
+                                       (True, 200, False),   # on
+                                       (False, 300, True),   # switched off
+                                       (False, 0, False)):   # the panda restarted
+      ps = log.PandaState.new_message(ignitionLine=ignition, canState0={"totalRxCnt": rx_cnt})
+      self.assertEqual(state.update(ps), expected, (ignition, rx_cnt))
+
+  def run_tool(self, script: str, exiting: threading.Event | None = None):
     with tempfile.TemporaryDirectory() as td:
-      path = Path(td) / "catch.json"
-      path.write_text(json.dumps(marker), encoding="utf-8")
+      root = Path(td)
+      tool = root / "tool"
+      tool.write_text("#!/usr/bin/env bash\n[[ $1 == ui-auto ]] || exit 9\nmkdir -p $2\n" + script)
+      tool.chmod(0o755)
+      with patch.object(auto, "TOOL_PATH", tool), patch.object(auto, "RUN_ROOT", root / "runs"):
+        status = auto.arm(exiting or threading.Event())
+      if exiting is not None:
+        deadline = time.monotonic() + 5
+        while time.monotonic() < deadline and not list(root.glob("runs/*/finished")):
+          time.sleep(0.01)
+      return status, sorted(p.name.split("-")[-1].split(".")[-1] if p.suffix else p.name for p in (root / "runs").rglob("*") if p.is_file())
 
-      claimed = auto._claim_native_catch(path)
-      assert claimed is not None
-      claimed_path, claimed_marker = claimed
-      self.assertEqual(claimed_marker["pandad_wrapper_pid"], 123)
-      self.assertFalse(path.exists())
-      self.assertTrue(claimed_path.exists())
+  def test_results(self):
+    done = json.dumps(status_row())
+    error = json.dumps(status_row(stage="error", done=False, error=True, progress=0))
+    asleep = json.dumps(status_row(stage="sleeping", done=False, progress=0))
+    for script, stage, left in ((f"echo '{done}'", "done", ["log"]),
+                                (f"echo '{error}'; exit 2", "error", ["log"]),
+                                ("echo usage; exit 2", "error", ["log"]),  # a kit without ui-auto
+                                (f"echo '{asleep}'", "sleeping", [])):  # nothing worth keeping
+      with self.subTest(script=script):
+        status, files = self.run_tool(script)
+        self.assertEqual((status["stage"], files), (stage, left))
 
-      # The rename already took it; nothing is left to claim a second time.
-      self.assertIsNone(auto._claim_native_catch(path))
-
-  def test_native_catch_ignores_foreign_files(self):
-    with tempfile.TemporaryDirectory() as td:
-      path = Path(td) / "catch.json"
-      for data in (b"{", b"not json", json.dumps({"schema": "something-else", "pandad_wrapper_pid": 123}).encode()):
-        with self.subTest(data=data):
-          path.write_bytes(data)
-          self.assertIsNone(auto._claim_native_catch(path))
-          self.assertTrue(path.exists())
-
-
-class TestOracleRearmReporting(unittest.TestCase):
-  def test_worker_readiness_does_not_erase_previous_result(self):
-    with patch.object(auto, "_stop_warm_worker"), \
-         patch.object(auto, "_exit_requested", False), \
-         patch.object(auto, "_warm_worker", None), \
-         patch.object(auto, "oracle_kit_compatibility", return_value=(True, "")), \
-         patch.object(auto, "WARM_WORKER_PATH", Mock(is_socket=Mock(return_value=True))), \
-         patch.object(auto.subprocess, "Popen", return_value=Mock(poll=Mock(return_value=None))), \
-         patch.object(auto, "_write_status") as write_status:
-      self.assertTrue(auto._start_warm_worker(publish_ready_status=False))
-      write_status.assert_not_called()
-      self.assertTrue(auto._start_warm_worker())
-      self.assertEqual(write_status.call_args.args[0], "armed")
+  def test_exit_asks_the_bringup_to_stop_and_never_kills_it(self):
+    exiting = threading.Event()
+    exiting.set()
+    status, files = self.run_tool("while [[ ! -f $2/cancel-requested ]]; do sleep 0.01; done; sleep 0.3; echo still here; touch $2/finished", exiting)
+    self.assertIsNone(status)
+    self.assertIn("finished", files)
 
 
 if __name__ == "__main__":

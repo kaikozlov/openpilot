@@ -29,8 +29,8 @@ DESCRIPTIONS = {
     "Changing this setting will restart openpilot if the car is powered on."
   ),
   'tss3_oracle_auto': tr_noop(
-    "TSS3 Toyota platforms. Preserves normal sleep behavior while off, then starts volatile RAM-oracle bringup on native Panda " +
-    "ignition detection. No EPS flash writes and no automatic Brake/FRC resets on a healthy run."
+    "TSS3 Toyota platforms. Arms by itself whenever the car is off but awake, the same way ARM does. " +
+    "No EPS flash writes and no automatic Brake/FRC resets on a healthy run."
   ),
   'tss3_oracle_manual': tr_noop(
     "TSS3 Toyota platforms. Arm while fully off and in Park, then press the brake and POWER normally. " +
@@ -105,7 +105,7 @@ class DeveloperLayout(Widget):
       lambda: tr("ARM") if tool_available() else tr("KIT MISSING"),
       description=lambda: tr(DESCRIPTIONS["tss3_oracle_manual"]),
       callback=self._on_tss3_oracle_bringup,
-      enabled=lambda: ui_state.is_offroad() and not ui_state.engaged,
+      enabled=lambda: ui_state.is_offroad() and not ui_state.engaged and not ui_state.auto_arm,
     )
 
 

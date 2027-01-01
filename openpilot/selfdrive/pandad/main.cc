@@ -17,5 +17,6 @@ int main(int argc, char *argv[]) {
   }
 
   std::string serial = (argc > 1) ? argv[1] : "";
-  return pandad_main_thread(serial);
+  pandad_main_thread(serial);
+  return 0;
 }

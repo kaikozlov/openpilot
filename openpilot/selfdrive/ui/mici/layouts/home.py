@@ -13,7 +13,7 @@ from openpilot.system.ui.widgets.label import UnifiedLabel, gui_label
 from openpilot.system.ui.lib.application import gui_app, FontWeight, MousePos, TextAlignment, TextAlignmentVertical
 from openpilot.system.ui.lib.text_measure import fit_text, measure_text_cached
 from openpilot.selfdrive.navigation.destinations import stop_name
-from openpilot.selfdrive.ui.mici.layouts.settings.tss3_oracle import can_arm
+from openpilot.selfdrive.ui.mici.layouts.settings.tss3_oracle import can_arm_by_hand
 from openpilot.selfdrive.ui.mici.widgets.row import GREEN, icon_texture
 from openpilot.selfdrive.ui.ui_state import ui_state, ChestnutState
 from openpilot.common.version import RELEASE_BRANCHES
@@ -136,7 +136,7 @@ class ArmPill(Pill):
   """Loads the signer of a TSS3 car at its next start."""
   def __init__(self):
     super().__init__('key')
-    self.set_visible(can_arm)
+    self.set_visible(can_arm_by_hand)
 
   def place(self, left: float, right: float, y: float):
     width = self._set_text("arm", ALERTS_ZONE_WIDTH)

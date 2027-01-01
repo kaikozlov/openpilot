@@ -7,7 +7,7 @@ from openpilot.system.ui.lib.application import gui_app
 from openpilot.selfdrive.ui.layouts.settings.common import restart_needed_callback
 from openpilot.selfdrive.ui.ui_state import ui_state
 from openpilot.selfdrive.ui.widgets.ssh_key import SshKeyFetcher
-from openpilot.selfdrive.ui.mici.layouts.settings.tss3_oracle import Tss3OracleBringupPage, can_arm, has_oracle
+from openpilot.selfdrive.ui.mici.layouts.settings.tss3_oracle import Tss3OracleBringupPage, can_arm, can_arm_by_hand, has_oracle
 from openpilot.selfdrive.ui.tss3_oracle_runner import tool_available
 
 
@@ -89,8 +89,7 @@ class DeveloperLayoutMici(NavScroller):
                                               description="Turn-by-turn navigation with a route map. Pick a place in settings, or tap the map.")
     self._tss3_oracle_auto_toggle = BigParamControl(
       "auto-arm TSS3 oracle", "Tss3OracleAutoArm",
-      description="TSS3 Toyota platforms. Preserves normal sleep behavior while OFF, then starts the volatile RAM-oracle bringup on " +
-                  "native Panda ignition detection. " +
+      description="TSS3 Toyota platforms. Arms by itself whenever the car is OFF but awake, the same way ARM does. " +
                   "No EPS flash writes and no automatic Brake/FRC resets on a healthy run."
     )
 
@@ -187,7 +186,7 @@ class DeveloperLayoutMici(NavScroller):
     self._tss3_oracle_auto_toggle.set_visible(oracle_visible)
     self._tss3_oracle_auto_toggle.set_enabled(lambda: can_arm() and tool_available())
     self._tss3_oracle_button.set_visible(oracle_visible)
-    self._tss3_oracle_button.set_enabled(can_arm)
+    self._tss3_oracle_button.set_enabled(can_arm_by_hand)
     self._tss3_oracle_button.set_value("ARM" if tool_available() else "KIT MISSING")
 
     # Refresh toggles from params to mirror external changes

@@ -1,18 +1,11 @@
 #include "selfdrive/pandad/pandad.h"
-#include "selfdrive/pandad/tss3_startup_catcher.h"
 
 #include <array>
 #include <bitset>
 #include <cassert>
 #include <cerrno>
-#include <cstdio>
-#include <fcntl.h>
-#include <fstream>
 #include <memory>
-#include <sys/socket.h>
-#include <sys/un.h>
 #include <thread>
-#include <unistd.h>
 #include <utility>
 
 #include "openpilot/cereal/gen/cpp/car.capnp.h"
@@ -29,268 +22,6 @@
 #define SATURATE_IL 1000
 
 ExitHandler do_exit;
-
-namespace {
-constexpr uint32_t TSS3_EPS_TX = 0x7A1U;
-constexpr uint32_t TSS3_EPS_RX = 0x7A9U;
-constexpr uint8_t TSS3_DIAG_BUS = 0U;
-constexpr uint64_t TSS3_EXTENDED_PERIOD_NS = 20ULL * 1000ULL * 1000ULL;
-constexpr uint64_t TSS3_WAKE_IDLE_NS = 3ULL * 1000ULL * 1000ULL * 1000ULL;
-constexpr uint64_t TSS3_STATE_POLL_NS = 10ULL * 1000ULL * 1000ULL;
-constexpr uint64_t TSS3_PARAM_POLL_NS = 250ULL * 1000ULL * 1000ULL;
-constexpr char TSS3_NATIVE_CATCH_PATH[] = "/tmp/tss3-oracle-native-catch.json";
-constexpr char TSS3_NATIVE_NOTIFY_PATH[] = "/tmp/tss3-oracle-native-catch.sock";
-// Mirrors ToyotaSafetyFlags.TSS3 in opendbc/car/toyota/values.py. Any Toyota
-// platform OpenDBC marks TSS3 sets this safety param bit, so the catcher
-// follows the platform list instead of matching one car.
-constexpr uint16_t TOYOTA_PARAM_TSS3 = 16U << 8;
-const std::string TSS3_EXTENDED_FRAME("\x02\x10\x03\x00\x00\x00\x00\x00", 8);
-const std::string TSS3_PROGRAMMING_FRAME("\x02\x10\x02\x00\x00\x00\x00\x00", 8);
-
-class Tss3OracleStartupCatcher {
-public:
-  void update(Panda *panda) {
-    const uint64_t now = nanos_since_boot();
-    if ((now - last_param_check_ns_) >= TSS3_PARAM_POLL_NS || !param_initialized_) {
-      enabled_ = tss3_auto_enabled();
-      last_param_check_ns_ = now;
-      param_initialized_ = true;
-      if (!enabled_ && active()) {
-        LOGW("TSS3 oracle startup catcher disarmed");
-        state_ = State::DISARMED;
-      }
-    }
-
-    if ((now - last_state_check_ns_) >= TSS3_STATE_POLL_NS || !ignition_initialized_) {
-      last_state_check_ns_ = now;
-      auto health = panda->get_state();
-      if (health) {
-        const bool ignition = (health->flags_pkt & (HEALTH_FLAG_IGNITION_LINE | HEALTH_FLAG_IGNITION_CAN)) != 0U;
-        update_ignition(panda, ignition, now);
-      }
-    }
-
-    if (state_ == State::CATCHING) {
-      if ((now - last_native_rx_ns_) > TSS3_WAKE_IDLE_NS) {
-        LOGW("TSS3 oracle vehicle bus asleep; waiting for bus wake");
-        reset_wake_attempt();
-        state_ = State::ARMED;
-      } else if (now >= next_extended_tx_ns_) {
-        send_extended(panda, now);
-      }
-    }
-  }
-
-  void process_rx(Panda *panda, const std::vector<can_frame> &frames) {
-    for (const auto &frame : frames) {
-      if (frame.src == TSS3_DIAG_BUS && frame.address != TSS3_EPS_TX &&
-          frame.address != TSS3_EPS_RX && frame.address != 0x777U) {
-        last_native_rx_ns_ = nanos_since_boot();
-        if (state_ == State::ARMED) {
-          start(panda, last_native_rx_ns_, frame.address);
-        }
-      }
-      if (state_ == State::CATCHING &&
-          frame.address == TSS3_EPS_RX && frame.src == TSS3_DIAG_BUS && is_tss3_exact_extended_response(frame.dat)) {
-        const uint64_t positive_ns = nanos_since_boot();
-        positive_extended_frame_ = frame.dat;
-        panda->can_send(TSS3_EPS_TX, TSS3_PROGRAMMING_FRAME, TSS3_DIAG_BUS);
-        const uint64_t programming_ns = nanos_since_boot();
-        positive_extended_ns_ = positive_ns;
-        programming_tx_ns_ = programming_ns;
-        if (write_marker()) notify_watcher();
-        state_ = State::CAUGHT;
-        LOGW("TSS3 oracle startup catcher sent 10 02 %.3f ms after exact positive 50 03",
-             (programming_ns - positive_ns) / 1e6);
-        return;
-      }
-    }
-  }
-
-  bool active() const {
-    // Preserve diagnostic safety while waiting or armed. Normal Panda state
-    // handling owns transceiver power; the catcher only uses bus 0.
-    return state_ == State::ARMED || state_ == State::CATCHING || state_ == State::CAUGHT;
-  }
-
-  bool caught() const {
-    return state_ == State::CAUGHT;
-  }
-
-private:
-  enum class State { DISARMED, ARMED, CATCHING, CAUGHT, WAIT_OFF };
-
-  bool tss3_auto_enabled() {
-    if (!params_.getBool("Tss3OracleAutoArm")) return false;
-    const std::string cp_bytes = params_.get("CarParamsPersistent");
-    if (cp_bytes.empty()) return false;
-    try {
-      AlignedBuffer aligned_buf;
-      capnp::FlatArrayMessageReader cmsg(aligned_buf.align(cp_bytes.data(), cp_bytes.size()));
-      const auto CP = cmsg.getRoot<cereal::CarParams>();
-      const auto safety_configs = CP.getSafetyConfigs();
-      if (safety_configs.size() == 0) return false;
-      const bool tss3 = (safety_configs[0].getSafetyModel() == cereal::CarParams::SafetyModel::TOYOTA) &&
-                        ((safety_configs[0].getSafetyParam() & TOYOTA_PARAM_TSS3) != 0U);
-      if (!tss3) return false;
-      fingerprint_ = CP.getCarFingerprint().cStr();
-      return true;
-    } catch (const kj::Exception &e) {
-      LOGE("TSS3 oracle startup catcher could not parse CarParamsPersistent: %s", e.getDescription().cStr());
-      return false;
-    }
-  }
-
-  void update_ignition(Panda *panda, bool ignition, uint64_t now) {
-    if (!ignition_initialized_) {
-      ignition_initialized_ = true;
-      last_ignition_ = ignition;
-      if (ignition) {
-        state_ = State::WAIT_OFF;
-        return;
-      }
-      if (enabled_) arm(panda);
-      return;
-    }
-
-    if (!ignition && last_ignition_ && state_ == State::WAIT_OFF) {
-      reset_for_off();
-      if (enabled_) arm(panda);
-    } else if (enabled_ && state_ == State::DISARMED) {
-      if (ignition) {
-        state_ = State::WAIT_OFF;
-      } else {
-        arm(panda);
-      }
-    }
-    if (ignition && !last_ignition_) {
-      ignition_ns_ = now;
-    } else if (!ignition) {
-      ignition_ns_ = 0;
-    }
-    last_ignition_ = ignition;
-  }
-
-  void reset_wake_attempt() {
-    wake_ns_ = 0;
-    first_extended_tx_ns_ = 0;
-    next_extended_tx_ns_ = 0;
-    positive_extended_frame_.clear();
-  }
-
-  void reset_for_off() {
-    state_ = State::DISARMED;
-    ignition_ns_ = 0;
-    last_native_rx_ns_ = 0;
-    reset_wake_attempt();
-    positive_extended_ns_ = 0;
-    programming_tx_ns_ = 0;
-    first_extended_before_power_wake_ = false;
-    power_wake_complete_ns_ = 0;
-    std::remove(TSS3_NATIVE_CATCH_PATH);
-  }
-
-  void arm(Panda *panda) {
-    std::remove(TSS3_NATIVE_CATCH_PATH);
-    // Safety policy is a firmware-side filter and does not wake CAN hardware.
-    // Preload it while OFF so the ignition hot path has no safety control
-    // transfer ahead of the first diagnostic request.
-    panda->set_safety_model(cereal::CarParams::SafetyModel::ELM327, 1U);
-    // Keep explicit packet formats authoritative after CAN-FD wake traffic,
-    // just as normal TSS3 safety does.
-    for (uint16_t bus = 0U; bus < PANDA_CAN_CNT; bus++) {
-      panda->set_can_fd_auto(bus, false);
-    }
-    state_ = State::ARMED;
-    LOGW("TSS3 oracle startup catcher armed in Panda power-save; waiting for vehicle wake");
-  }
-
-  void start(Panda *panda, uint64_t now, uint32_t address) {
-    std::remove(TSS3_NATIVE_CATCH_PATH);
-    wake_ns_ = now;
-    wake_trigger_address_ = address;
-    state_ = State::CATCHING;
-    send_extended(panda, now);
-    first_extended_before_power_wake_ = true;
-    LOGW("TSS3 oracle armed on vehicle bus0 activity");
-  }
-
-  void send_extended(Panda *panda, uint64_t now) {
-    panda->can_send(TSS3_EPS_TX, TSS3_EXTENDED_FRAME, TSS3_DIAG_BUS);
-    const uint64_t sent_ns = nanos_since_boot();
-    if (first_extended_tx_ns_ == 0) first_extended_tx_ns_ = sent_ns;
-    next_extended_tx_ns_ = now + TSS3_EXTENDED_PERIOD_NS;
-  }
-
-  bool write_marker() const {
-    const std::string tmp = std::string(TSS3_NATIVE_CATCH_PATH) + ".tmp";
-    std::ofstream out(tmp, std::ios::trunc);
-    if (!out) {
-      LOGE("failed to open TSS3 native catch marker: errno=%d", errno);
-      return false;
-    }
-    out << "{\n"
-        << "  \"schema\": \"tss3-oracle-native-catch-v1\",\n"
-        << "  \"target\": \"" << fingerprint_ << "\",\n"
-        << "  \"pandad_wrapper_pid\": " << getppid() << ",\n"
-        << "  \"wake_trigger_monotonic_ns\": " << wake_ns_ << ",\n"
-        << "  \"wake_trigger_address\": " << wake_trigger_address_ << ",\n"
-        << "  \"ignition_monotonic_ns\": " << ignition_ns_ << ",\n"
-        << "  \"first_extended_tx_monotonic_ns\": " << first_extended_tx_ns_ << ",\n"
-        << "  \"positive_extended_monotonic_ns\": " << positive_extended_ns_ << ",\n"
-        << "  \"positive_extended_frame_hex\": \""
-        << util::hexdump(reinterpret_cast<const uint8_t *>(positive_extended_frame_.data()), positive_extended_frame_.size()) << "\",\n"
-        << "  \"programming_tx_monotonic_ns\": " << programming_tx_ns_ << ",\n"
-        << "  \"first_extended_before_power_wake\": " << (first_extended_before_power_wake_ ? "true" : "false") << ",\n"
-        << "  \"power_wake_complete_monotonic_ns\": " << power_wake_complete_ns_ << ",\n"
-        << "  \"programming_after_50_03_ms\": " << ((programming_tx_ns_ - positive_extended_ns_) / 1e6) << ",\n"
-        << "  \"verdict\": \"programming_request_sent_after_exact_50_03\"\n"
-        << "}\n";
-    out.close();
-    if (std::rename(tmp.c_str(), TSS3_NATIVE_CATCH_PATH) != 0) {
-      LOGE("failed to publish TSS3 native catch marker: errno=%d", errno);
-      return false;
-    }
-    return true;
-  }
-
-  void notify_watcher() const {
-    const int fd = socket(AF_UNIX, SOCK_DGRAM, 0);
-    if (fd < 0) return;
-    fcntl(fd, F_SETFD, FD_CLOEXEC);
-    fcntl(fd, F_SETFL, O_NONBLOCK);
-    sockaddr_un addr = {};
-    addr.sun_family = AF_UNIX;
-    std::snprintf(addr.sun_path, sizeof(addr.sun_path), "%s", TSS3_NATIVE_NOTIFY_PATH);
-    const char notification = 1;
-    if (sendto(fd, &notification, sizeof(notification), 0, reinterpret_cast<sockaddr *>(&addr), sizeof(addr)) < 0) {
-      LOGW("TSS3 oracle native catch notification unavailable: errno=%d", errno);
-    }
-    close(fd);
-  }
-
-  std::string fingerprint_;
-  Params params_;
-  State state_ = State::DISARMED;
-  bool enabled_ = false;
-  bool param_initialized_ = false;
-  bool ignition_initialized_ = false;
-  bool last_ignition_ = false;
-  uint64_t last_param_check_ns_ = 0;
-  uint64_t last_state_check_ns_ = 0;
-  uint64_t wake_ns_ = 0;
-  uint32_t wake_trigger_address_ = 0;
-  uint64_t last_native_rx_ns_ = 0;
-  uint64_t ignition_ns_ = 0;
-  uint64_t first_extended_tx_ns_ = 0;
-  uint64_t positive_extended_ns_ = 0;
-  std::string positive_extended_frame_;
-  uint64_t programming_tx_ns_ = 0;
-  uint64_t next_extended_tx_ns_ = 0;
-  bool first_extended_before_power_wake_ = false;
-  uint64_t power_wake_complete_ns_ = 0;
-};
-}  // namespace
 
 Panda *connect(std::string serial) {
   std::unique_ptr<Panda> panda;
@@ -343,12 +74,11 @@ void can_send_thread(Panda *panda, bool fake_send) {
   }
 }
 
-void can_recv(Panda *panda, PubMaster *pm, Tss3OracleStartupCatcher *startup_catcher) {
+void can_recv(Panda *panda, PubMaster *pm) {
   static std::vector<can_frame> raw_can_data;
   {
     raw_can_data.clear();
     bool valid = panda->can_receive(raw_can_data);
-    if (startup_catcher != nullptr) startup_catcher->process_rx(panda, raw_can_data);
 
     MessageBuilder msg;
     auto evt = msg.initEvent();
@@ -421,7 +151,7 @@ void fill_panda_can_state(cereal::PandaState::PandaCanState::Builder &cs, const 
   cs.setCanCoreResetCnt(can_health.can_core_reset_cnt);
 }
 
-std::optional<bool> send_panda_states(PubMaster *pm, Panda *panda, bool is_onroad, bool spoofing_started, bool startup_catcher_active) {
+std::optional<bool> send_panda_states(PubMaster *pm, Panda *panda, bool is_onroad, bool spoofing_started) {
   // build msg
   MessageBuilder msg;
   auto evt = msg.initEvent();
@@ -461,7 +191,7 @@ std::optional<bool> send_panda_states(PubMaster *pm, Panda *panda, bool is_onroa
 
   // set safety mode to NO_OUTPUT when car is off or we're not onroad. ELM327 is an alternative if we want to leverage athenad/connect
   bool should_close_relay = !ignition_local || !is_onroad;
-  if (!startup_catcher_active && should_close_relay && (health.safety_mode_pkt != (uint8_t)(cereal::CarParams::SafetyModel::NO_OUTPUT))) {
+  if (should_close_relay && (health.safety_mode_pkt != (uint8_t)(cereal::CarParams::SafetyModel::NO_OUTPUT))) {
     panda->set_safety_model(cereal::CarParams::SafetyModel::NO_OUTPUT);
   }
 
@@ -514,8 +244,8 @@ void send_peripheral_state(Panda *panda, PubMaster *pm) {
   pm->send("peripheralState", msg);
 }
 
-void process_panda_state(Panda *panda, PubMaster *pm, bool engaged, bool is_onroad, bool spoofing_started, bool startup_catcher_active) {
-  auto ignition_opt = send_panda_states(pm, panda, is_onroad, spoofing_started, startup_catcher_active);
+void process_panda_state(Panda *panda, PubMaster *pm, bool engaged, bool is_onroad, bool spoofing_started) {
+  auto ignition_opt = send_panda_states(pm, panda, is_onroad, spoofing_started);
   if (!ignition_opt) {
     LOGE("Failed to get ignition_opt");
     return;
@@ -605,7 +335,7 @@ void process_peripheral_state(Panda *panda, PubMaster *pm, bool no_fan_control, 
   }
 }
 
-bool pandad_run(Panda *panda) {
+void pandad_run(Panda *panda) {
   const bool no_fan_control = getenv("NO_FAN_CONTROL") != nullptr;
   const bool spoofing_started = getenv("STARTED") != nullptr;
   const bool fake_send = getenv("FAKESEND") != nullptr;
@@ -617,24 +347,12 @@ bool pandad_run(Panda *panda) {
   SubMaster sm({"selfdriveState", "deviceState"});
   PubMaster pm({"can", "pandaStates", "peripheralState"});
   PandaSafety panda_safety(panda);
-  Tss3OracleStartupCatcher tss3_startup_catcher;
   bool engaged = false;
   bool is_onroad = false;
-  bool oracle_handoff = false;
 
   // Main loop: receive CAN first, then process lower priority panda and peripheral state.
   while (!do_exit) {
-    tss3_startup_catcher.update(panda);
-    can_recv(panda, &pm, &tss3_startup_catcher);
-    if (tss3_startup_catcher.caught()) {
-      // The warm uploader is already connected passively and the catch marker
-      // has been published. Stop all native Panda traffic immediately so the
-      // managed wrapper can grant its cooperative lease without waiting for a
-      // second signal-driven shutdown round trip.
-      oracle_handoff = true;
-      do_exit = true;
-      break;
-    }
+    can_recv(panda, &pm);
 
     // Process peripheral state at 20 Hz
     if (rk.frame() % 5 == 0) {
@@ -648,8 +366,8 @@ bool pandad_run(Panda *panda) {
       if (sm.updated("deviceState")) {
         is_onroad = sm["deviceState"].getDeviceState().getStarted();
       }
-      process_panda_state(panda, &pm, engaged, is_onroad, spoofing_started, tss3_startup_catcher.active());
-      if (!tss3_startup_catcher.active()) panda_safety.configureSafetyMode(is_onroad);
+      process_panda_state(panda, &pm, engaged, is_onroad, spoofing_started);
+      panda_safety.configureSafetyMode(is_onroad);
     }
 
     // Send out peripheralState at 2Hz
@@ -672,21 +390,20 @@ bool pandad_run(Panda *panda) {
   }
 
   // Close relay on exit to prevent a fault
-  if (!oracle_handoff && is_onroad && !engaged) {
+  if (is_onroad && !engaged) {
     panda->set_safety_model(cereal::CarParams::SafetyModel::NO_OUTPUT);
   }
 
   send_thread.join();
-  return oracle_handoff;
 }
 
-int pandad_main_thread(std::string serial) {
+void pandad_main_thread(std::string serial) {
   if (serial.empty()) {
     auto serials = Panda::list();
 
     if (serials.empty()) {
       LOGW("no pandas found, exiting");
-      return 0;
+      return;
     }
     serial = serials[0];
   }
@@ -700,12 +417,10 @@ int pandad_main_thread(std::string serial) {
     util::sleep_for(100);
   }
 
-  bool oracle_handoff = false;
   if (!do_exit) {
     LOGW("connected to panda");
-    oracle_handoff = pandad_run(panda);
+    pandad_run(panda);
   }
 
   delete panda;
-  return oracle_handoff ? TSS3_ORACLE_HANDOFF_EXIT_CODE : 0;
 }

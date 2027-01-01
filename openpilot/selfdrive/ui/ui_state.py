@@ -274,6 +274,7 @@ class UIState:
     self.personality_param = self.params.get("LongitudinalPersonality", return_default=True)
     self.navigation_enabled = self.params.get_bool("NavigationEnabled")
     self.nav_destination = self.params.get("NavDestination")
+    self.auto_arm = self.params.get_bool("Tss3OracleAutoArm")
     self.nav_stops_after = len(self.params.get("NavStops") or [])
     self.chestnut_active = self.params.get("ChestnutActive")
     self.chestnut_loading = self.params.get_bool("ChestnutLoading")
