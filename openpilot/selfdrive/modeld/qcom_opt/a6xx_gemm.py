@@ -207,6 +207,11 @@ def isam_f32(dst_r: int, coord_r: int, tex_idx: int) -> int:
   return (0xA0001F00 << 32) | (dst_r << 32) | (tex_idx << 25) | (coord_r << 1) | 1
 
 
+def isam_u32(dst_r: int, coord_r: int, tex_idx: int) -> int:
+  """One 128-bit texel into a full vec4. Through a RGBA32_UINT view that's two neighbouring RGBA16F texels, bit for bit."""
+  return (0xA0003F00 << 32) | (dst_r << 32) | (tex_idx << 25) | (coord_r << 1) | 1
+
+
 def mad_f16_rpt3(dst_hr: int, s0_hr: int, s1_hr: int, s2_hr: int, sy: bool = False, ss: bool = False) -> int:
   return (
     (0x63000000 << 32)
@@ -2111,10 +2116,42 @@ def _emit_hr_gather_dag(
   return True
 
 
-def _assemble_gemm(spec: _GemmSpec, cl_abi: bool = True) -> tuple[list[int], int, int, int]:
+def _reorder_ids(order: str, dims: dict[str, int], id_regs: dict[str, int], temps: list[int]) -> list[int]:
+  """Hands out the workgroup's ids in another order, which changes what threads next to each other read.
+
+  `order` has the id ("0", "1" or "2") that each bit of the thread's number goes to, lowest bit first.
+  """
+  bits = {n: (dims.get(f"lidx{n}", 1) - 1).bit_length() for n in "012"}
+  assert all(order.count(n) == bits[n] and dims.get(f"lidx{n}", 1) == 1 << bits[n] for n in "012")
+  tid, t, out = temps[0], temps[1], [mov_f32(temps[0], id_regs["lidx0"]), nop(5)]
+  sh = bits["0"]
+  for n in "12":
+    if bits[n]:
+      out += [shl_b_imm(t, id_regs[f"lidx{n}"], sh), nop(4), or_b_reg(tid, tid, t), nop(4)]
+      sh += bits[n]
+  for n in "012":
+    if not bits[n]:
+      continue
+    dst, done = id_regs[f"lidx{n}"], 0
+    out += [mov_imm_s32(dst, 0), nop(5)]
+    i = 0
+    while i < len(order):
+      if order[i] != n:
+        i += 1
+        continue
+      j = i
+      while j < len(order) and order[j] == n:
+        j += 1
+      out += [shr_b_imm(t, tid, i), nop(4), and_b_imm(t, t, (1 << (j - i)) - 1), nop(4), shl_b_imm(t, t, done), nop(4), or_b_reg(dst, dst, t), nop(4)]
+      done, i = done + j - i, j
+  return out
+
+
+def _assemble_gemm(spec: _GemmSpec, cl_abi: bool = True, wide_b: bool = False, order: str = "") -> tuple[list[int], int, int, int]:
   """Assemble A6xx machine code for `spec`. Returns `(insns, fregs, hregs, shmem_bytes)`.
 
   `cl_abi`: an OpenCL dispatch (CP_RUN_OPENCL) adds the group offsets in c7.xyz. CP_EXEC_CS, which IR3 kernels use, has none.
+  `wide_b`: B's texture is bound as RGBA32_UINT at half the width, so kk=0,1 and kk=2,3 are read in one go.
   """
   asm = _A6xxAsm()
   u_m, u_n = spec.u_m, spec.u_n
@@ -2209,6 +2246,8 @@ def _assemble_gemm(spec: _GemmSpec, cl_abi: bool = True) -> tuple[list[int], int
   }
   # Temps available in prologue: r4..(fregs-1) (all dead before acc zeroing!)
   p_temps = [R(r, c) for r in range(4, fregs) for c in range(4)]
+  if order:
+    asm.emit(*_reorder_ids(order, spec.dims, id_regs, p_temps))
 
   # Pack lidx bits into r0.z[17:10], k_rem=(k_iters-1) into r0.z[9:0], b_base_y[0] into r0.z[31:18]!
   lidx_layout: list[tuple[str, int, int]] = []  # (name, shift, mask)
@@ -2266,6 +2305,11 @@ def _assemble_gemm(spec: _GemmSpec, cl_abi: bool = True) -> tuple[list[int], int
   asm.eval_int(spec.b_base_x[0], R(0, 1), id_regs, p_temps)
   asm.eval_int(spec.b_base_x[1], R(0, 3), id_regs, p_temps)
   asm.eval_int(spec.a_base_y, R(1, 1), id_regs, p_temps)
+  wide_b = wide_b and u_n == 8
+  b_dk_x = spec.b_dk_x
+  if wide_b:
+    asm.emit(nop(5), shr_b_imm(R(0, 1), R(0, 1), 1), shr_b_imm(R(0, 3), R(0, 3), 1))
+    b_dk_x //= 2
 
   a_lin_stride: int | None = None
   loop_iters_packed = (spec.k_iters // 2) if unroll_1x4 else spec.k_iters
@@ -2388,6 +2432,19 @@ def _assemble_gemm(spec: _GemmSpec, cl_abi: bool = True) -> tuple[list[int], int
 
   def _emit_b_coords_into(b0_r: int, b1_r: int) -> list[int]:
     """Compute B0..B3 coords into b0_r..b0_r+1 and B4..B7 coords into b1_r..b1_r+1 (self-destructive isam!)."""
+    if wide_b:
+      # only r.xy of each of the four registers, which its one 128-bit isam then overwrites
+      return [
+        shr_b_imm(R(b0_r, 1), R(0, 2), 18),
+        _b_x_op(R(b0_r, 0), R(0, 1), kdx[0] // 2),
+        _b_x_op(R(b0_r + 1, 0), R(0, 1), kdx[2] // 2),
+        _b_x_op(R(b1_r, 0), R(0, 3), kdx[0] // 2),
+        _b_x_op(R(b1_r + 1, 0), R(0, 3), kdx[2] // 2),
+        nop(1),
+        mov_f32(R(b0_r + 1, 1), R(b0_r, 1)),
+        mov_f32(R(b1_r, 1), R(b0_r, 1)) if by_diff == 0 else add_s_imm(R(b1_r, 1), R(b0_r, 1), by_diff),
+        mov_f32(R(b1_r + 1, 1), R(b0_r, 1)) if by_diff == 0 else add_s_imm(R(b1_r + 1, 1), R(b0_r, 1), by_diff),
+      ]
     out = [
       shr_b_imm(R(b0_r, 1), R(0, 2), 18),  # b_y0 (cat2 -> cat1 mov_f32 needs >=6 intervening cycles on a630)
       _b_x_op(R(b0_r, 0), R(0, 1), kdx[0]),
@@ -2418,6 +2475,12 @@ def _assemble_gemm(spec: _GemmSpec, cl_abi: bool = True) -> tuple[list[int], int
       ])
     return out
 
+  def _b_burst(b0_r: int, b1_r: int) -> list[int]:
+    """The isams for `_emit_b_coords_into`'s coordinates."""
+    if wide_b:
+      return [isam_u32(R(r), R(r), spec.tex_b) for r in (b0_r, b0_r + 1, b1_r, b1_r + 1)]
+    return [isam_f16(2 * R(b_r) + 4 * kk, R(b_r + kk // 2, (kk % 2) * 2), spec.tex_b) for b_r in (b0_r, b1_r) for kk in range(4)]
+
   if swp_mode is not None:
     # === SOFTWARE-PIPELINED 8x8 / 4x8 INNER LOOP (zero (ss), overlapped isam + MADs, 288 GF!) ===
     b0_r, b1_r, a_r = (10, 12, 14) if is_8x8 else (6, 8, 10)
@@ -2431,13 +2494,26 @@ def _assemble_gemm(spec: _GemmSpec, cl_abi: bool = True) -> tuple[list[int], int
       dx = spec.a_row_dx[rr] - base_off
       return [mov_f32(dreg, base_reg) if dx == 0 else add_s_imm(dreg, base_reg, dx), _ay(dreg + 1, rr)]
 
+    # B's reads come in `b_steps` per side and iteration: one texel each, or two with wide_b
+    b_steps = 2 if wide_b else 4
+
+    def _b_coords(i: int) -> list[int]:
+      br_lo, br_hi = (R(b0_r + i), R(b1_r + i)) if wide_b else (R(b0_r + (i // 2), (i % 2) * 2), R(b1_r + (i // 2), (i % 2) * 2))
+      dx = kdx[2 * i] // 2 if wide_b else kdx[i]
+      return [_b_x_op(br_lo, R(0, 1), dx), mov_f32(br_lo + 1, R(1, 2)), _b_x_op(br_hi, R(0, 3), dx), mov_f32(br_hi + 1, by1_reg)]
+
+    def _b_reads(i: int) -> list[int]:
+      if wide_b:
+        return [isam_u32(R(b0_r + i), R(b0_r + i), spec.tex_b), isam_u32(R(b1_r + i), R(b1_r + i), spec.tex_b)]
+      return [
+        isam_f16(R(b_lo_hr + i, 0), R(b0_r + (i // 2), (i % 2) * 2), spec.tex_b),
+        isam_f16(R(b_hi_hr + i, 0), R(b1_r + (i // 2), (i % 2) * 2), spec.tex_b),
+      ]
+
     # Prologue prime for k = 0: B0..7 into b0_r..b1_r+1, A0..min(4,u_m)-1 into a_r..a_r+1
     n_prime_a = min(4, u_m)
-    for kk in range(4):
-      br_lo = R(b0_r + (kk // 2), (kk % 2) * 2)
-      br_hi = R(b1_r + (kk // 2), (kk % 2) * 2)
-      asm.emit(_b_x_op(br_lo, R(0, 1), kdx[kk]), mov_f32(br_lo + 1, R(1, 2)))
-      asm.emit(_b_x_op(br_hi, R(0, 3), kdx[kk]), mov_f32(br_hi + 1, by1_reg))
+    for i in range(b_steps):
+      asm.emit(*_b_coords(i))
     if swp_mode == "lin_r1w":
       asm.emit(
         mov_f32(R(a_r, 0), R(0, 0)),
@@ -2454,12 +2530,11 @@ def _assemble_gemm(spec: _GemmSpec, cl_abi: bool = True) -> tuple[list[int], int
       for dr in range(n_prime_a):
         asm.emit(*_ac_imm(R(a_r + (dr // 2), (dr % 2) * 2), dr))
     asm.emit(nop(3))
-    for kk in range(4):
-      asm.emit(isam_f16(R(b_lo_hr + kk, 0), R(b0_r + (kk // 2), (kk % 2) * 2), spec.tex_b))
-      asm.emit(isam_f16(R(b_hi_hr + kk, 0), R(b1_r + (kk // 2), (kk % 2) * 2), spec.tex_b))
+    for i in range(b_steps):
+      asm.emit(*_b_reads(i))
     for dr in range(n_prime_a):
       asm.emit(isam_f16(R(a_hr + dr, 0), R(a_r + (dr // 2), (dr % 2) * 2), spec.tex_a))
-    asm.emit(add_s_imm(R(0, 1), R(0, 1), spec.b_dk_x), add_s_imm(R(0, 3), R(0, 3), spec.b_dk_x))
+    asm.emit(add_s_imm(R(0, 1), R(0, 1), b_dk_x), add_s_imm(R(0, 3), R(0, 3), b_dk_x))
     if not is_8x8:
       asm.emit(add_s_imm(R(0, 0), R(0, 0), spec.a_dk_x))
     asm.emit(nop(3))
@@ -2516,12 +2591,8 @@ def _assemble_gemm(spec: _GemmSpec, cl_abi: bool = True) -> tuple[list[int], int
           asm.emit(mad_f16_rpt3(R(acc_lo_hr + rr, 0), R(a_hr + dr, kk), R(b_lo_hr + kk, 0), R(acc_lo_hr + rr, 0), sy=first))
           first = False
           asm.emit(mad_f16_rpt3(R(acc_hi_hr + rr, 0), R(a_hr + dr, kk), R(b_hi_hr + kk, 0), R(acc_hi_hr + rr, 0)))
-          if kk >= 1 and dr == 0:
-            pk = kk - 1
-            asm.emit(
-              isam_f16(R(b_lo_hr + pk, 0), R(b0_r + (pk // 2), (pk % 2) * 2), spec.tex_b),
-              isam_f16(R(b_hi_hr + pk, 0), R(b1_r + (pk // 2), (pk % 2) * 2), spec.tex_b),
-            )
+          if dr == 0 and (kk == 2 if wide_b else kk >= 1):
+            asm.emit(*_b_reads(0 if wide_b else kk - 1))
           if kk == 3:
             if swp_mode == "lin_r1w":
               if dr == 0:
@@ -2555,24 +2626,18 @@ def _assemble_gemm(spec: _GemmSpec, cl_abi: bool = True) -> tuple[list[int], int
               if dr == 0:
                 asm.emit(cmps_eq_imm(R(1, 0), 0), add_s_imm(R(0, 2), R(0, 2), -1))
         if kk < 3:
-          br_lo = R(b0_r + (kk // 2), (kk % 2) * 2)
-          br_hi = R(b1_r + (kk // 2), (kk % 2) * 2)
-          asm.emit(_b_x_op(br_lo, R(0, 1), kdx[kk]), mov_f32(br_lo + 1, R(1, 2)))
-          asm.emit(_b_x_op(br_hi, R(0, 3), kdx[kk]), mov_f32(br_hi + 1, by1_reg))
+          if not wide_b or kk == 1:
+            asm.emit(*_b_coords(0 if wide_b else kk))
           if kk == 2:
             asm.emit(and_b_imm(R(1, 0), R(0, 2), 0x3FF))
-      asm.emit(
-        _b_x_op(R(b0_r + 1, 2), R(0, 1), kdx[3]), mov_f32(R(b0_r + 1, 3), R(1, 2)),
-        _b_x_op(R(b1_r + 1, 2), R(0, 3), kdx[3]), mov_f32(R(b1_r + 1, 3), by1_reg),
-      )
+      asm.emit(*_b_coords(b_steps - 1))
       if swp_mode != "lin_r1w":
         asm.emit(*_ac_imm(R(a_r + 1, 2), 3))
       asm.emit(
-        add_s_imm(R(0, 1), R(0, 1), spec.b_dk_x),
-        add_s_imm(R(0, 3), R(0, 3), spec.b_dk_x),
+        add_s_imm(R(0, 1), R(0, 1), b_dk_x),
+        add_s_imm(R(0, 3), R(0, 3), b_dk_x),
         nop(2),
-        isam_f16(R(b_lo_hr + 3, 0), R(b0_r + 1, 2), spec.tex_b),
-        isam_f16(R(b_hi_hr + 3, 0), R(b1_r + 1, 2), spec.tex_b),
+        *_b_reads(b_steps - 1),
         isam_f16(R(a_hr + 3, 0), R(a_r + 1, 2), spec.tex_a),
       )
       asm.emit(br_not_p0(loop_start - len(asm.code)))
@@ -2585,12 +2650,8 @@ def _assemble_gemm(spec: _GemmSpec, cl_abi: bool = True) -> tuple[list[int], int
           asm.emit(mad_f16_rpt3(R(acc_lo_hr + dr, 0), R(a_hr + dr, kk), R(b_lo_hr + kk, 0), R(acc_lo_hr + dr, 0), sy=first))
           first = False
           asm.emit(mad_f16_rpt3(R(acc_hi_hr + dr, 0), R(a_hr + dr, kk), R(b_hi_hr + kk, 0), R(acc_hi_hr + dr, 0)))
-          if kk >= 1 and dr == 0:
-            pk = kk - 1
-            asm.emit(
-              isam_f16(R(b_lo_hr + pk, 0), R(b0_r + (pk // 2), (pk % 2) * 2), spec.tex_b),
-              isam_f16(R(b_hi_hr + pk, 0), R(b1_r + (pk // 2), (pk % 2) * 2), spec.tex_b),
-            )
+          if dr == 0 and (kk == 2 if wide_b else kk >= 1):
+            asm.emit(*_b_reads(0 if wide_b else kk - 1))
           if kk == 3:
             if swp_mode == "lin_r1w":
               if dr == 0:
@@ -2622,26 +2683,20 @@ def _assemble_gemm(spec: _GemmSpec, cl_abi: bool = True) -> tuple[list[int], int
               if dr == 0:
                 asm.emit(cmps_eq_imm(R(1, 0), 0), add_s_imm(R(0, 2), R(0, 2), -1))
         if kk < 3:
-          br_lo = R(b0_r + (kk // 2), (kk % 2) * 2)
-          br_hi = R(b1_r + (kk // 2), (kk % 2) * 2)
-          asm.emit(_b_x_op(br_lo, R(0, 1), kdx[kk]), mov_f32(br_lo + 1, R(1, 2)))
-          asm.emit(_b_x_op(br_hi, R(0, 3), kdx[kk]), mov_f32(br_hi + 1, by1_reg))
+          if not wide_b or kk == 1:
+            asm.emit(*_b_coords(0 if wide_b else kk))
           if kk == 2:
             asm.emit(and_b_imm(R(1, 0), R(0, 2), 0x3FF))
-      asm.emit(
-        _b_x_op(R(b0_r + 1, 2), R(0, 1), kdx[3]), mov_f32(R(b0_r + 1, 3), R(1, 2)),
-        _b_x_op(R(b1_r + 1, 2), R(0, 3), kdx[3]), mov_f32(R(b1_r + 1, 3), by1_reg),
-      )
+      asm.emit(*_b_coords(b_steps - 1))
       last_a_crd = R(a_r + (last_dr // 2), (last_dr % 2) * 2)
       if swp_mode != "lin_r1w":
         asm.emit(*_ac_imm(last_a_crd, last_dr))
       asm.emit(
         add_s_imm(R(0, 0), R(0, 0), spec.a_dk_x),
-        add_s_imm(R(0, 1), R(0, 1), spec.b_dk_x),
-        add_s_imm(R(0, 3), R(0, 3), spec.b_dk_x),
+        add_s_imm(R(0, 1), R(0, 1), b_dk_x),
+        add_s_imm(R(0, 3), R(0, 3), b_dk_x),
         nop(2),
-        isam_f16(R(b_lo_hr + 3, 0), R(b0_r + 1, 2), spec.tex_b),
-        isam_f16(R(b_hi_hr + 3, 0), R(b1_r + 1, 2), spec.tex_b),
+        *_b_reads(b_steps - 1),
         isam_f16(R(a_hr + last_dr, 0), last_a_crd, spec.tex_a),
       )
       asm.emit(br_not_p0(loop_start - len(asm.code)))
@@ -2656,14 +2711,7 @@ def _assemble_gemm(spec: _GemmSpec, cl_abi: bool = True) -> tuple[list[int], int
     asm.emit(*_emit_a_coords_into(R(0, 0), 0, [(0, R(14, 0)), (1, R(14, 2)), (2, R(15, 0)), (3, R(15, 2))]))
     asm.emit(
       # All 12 isams in one unbroken burst (ZERO (ss) stalls! >=8 insns already separate B/A coord writes from isam)
-      isam_f16(R(b_lo_hr + 0, 0), R(10, 0), spec.tex_b),
-      isam_f16(R(b_lo_hr + 1, 0), R(10, 2), spec.tex_b),
-      isam_f16(R(b_lo_hr + 2, 0), R(11, 0), spec.tex_b),
-      isam_f16(R(b_lo_hr + 3, 0), R(11, 2), spec.tex_b),
-      isam_f16(R(b_hi_hr + 0, 0), R(12, 0), spec.tex_b),
-      isam_f16(R(b_hi_hr + 1, 0), R(12, 2), spec.tex_b),
-      isam_f16(R(b_hi_hr + 2, 0), R(13, 0), spec.tex_b),
-      isam_f16(R(b_hi_hr + 3, 0), R(13, 2), spec.tex_b),
+      *_b_burst(10, 12),
       isam_f16(R(a_hr + 0, 0), R(14, 0), spec.tex_a),
       isam_f16(R(a_hr + 1, 0), R(14, 2), spec.tex_a),
       isam_f16(R(a_hr + 2, 0), R(15, 0), spec.tex_a),
@@ -2739,8 +2787,8 @@ def _assemble_gemm(spec: _GemmSpec, cl_abi: bool = True) -> tuple[list[int], int
             asm.emit(
               and_b_imm(R(1, 0), R(0, 2), 0x3FF),
               add_s_imm(R(0, 0), R(0, 0), spec.a_dk_x),
-              add_s_imm(R(0, 1), R(0, 1), spec.b_dk_x),
-              add_s_imm(R(0, 3), R(0, 3), spec.b_dk_x),
+              add_s_imm(R(0, 1), R(0, 1), b_dk_x),
+              add_s_imm(R(0, 3), R(0, 3), b_dk_x),
             )
           elif pair == 2 and kk == 2 and dr == 2:
             asm.emit(cmps_eq_imm(R(1, 0), 0), add_s_imm(R(0, 2), R(0, 2), -1))
@@ -2911,19 +2959,12 @@ def _assemble_gemm(spec: _GemmSpec, cl_abi: bool = True) -> tuple[list[int], int
       mov_f32(R(a_r, 0), R(0, 0)),
       mov_f32(R(a_r, 1), R(1, 1)),
       nop(3),
-      isam_f16(R(b_lo_hr + 0, 0), R(b0_r, 0), spec.tex_b),
-      isam_f16(R(b_lo_hr + 1, 0), R(b0_r, 2), spec.tex_b),
-      isam_f16(R(b_lo_hr + 2, 0), R(b0_r + 1, 0), spec.tex_b),
-      isam_f16(R(b_lo_hr + 3, 0), R(b0_r + 1, 2), spec.tex_b),
-      isam_f16(R(b_hi_hr + 0, 0), R(b1_r, 0), spec.tex_b),
-      isam_f16(R(b_hi_hr + 1, 0), R(b1_r, 2), spec.tex_b),
-      isam_f16(R(b_hi_hr + 2, 0), R(b1_r + 1, 0), spec.tex_b),
-      isam_f16(R(b_hi_hr + 3, 0), R(b1_r + 1, 2), spec.tex_b),
+      *_b_burst(b0_r, b1_r),
       isam_f16(R(a_hr + 0, 0), R(a_r, 0), spec.tex_a),
       and_b_imm(R(1, 0), R(0, 2), 0x3FF),
       add_s_imm(R(0, 0), R(0, 0), spec.a_dk_x),
-      add_s_imm(R(0, 1), R(0, 1), spec.b_dk_x),
-      add_s_imm(R(0, 3), R(0, 3), spec.b_dk_x),
+      add_s_imm(R(0, 1), R(0, 1), b_dk_x),
+      add_s_imm(R(0, 3), R(0, 3), b_dk_x),
     )
     if spec.dot_mode:
       for j in range(4):
@@ -2961,14 +3002,7 @@ def _assemble_gemm(spec: _GemmSpec, cl_abi: bool = True) -> tuple[list[int], int
     asm.emit(*_emit_a_coords_into(R(0, 0), 0, [(rr, R(10 + (rr // 2), (rr % 2) * 2)) for rr in range(u_m)]))
     asm.emit(
       # All B + A isams in one unbroken burst (ZERO (ss) stalls! >=6 insns already separate B/A coord writes from isam)
-      isam_f16(R(b_lo_hr + 0, 0), R(6, 0), spec.tex_b),
-      isam_f16(R(b_lo_hr + 1, 0), R(6, 2), spec.tex_b),
-      isam_f16(R(b_lo_hr + 2, 0), R(7, 0), spec.tex_b),
-      isam_f16(R(b_lo_hr + 3, 0), R(7, 2), spec.tex_b),
-      isam_f16(R(b_hi_hr + 0, 0), R(8, 0), spec.tex_b),
-      isam_f16(R(b_hi_hr + 1, 0), R(8, 2), spec.tex_b),
-      isam_f16(R(b_hi_hr + 2, 0), R(9, 0), spec.tex_b),
-      isam_f16(R(b_hi_hr + 3, 0), R(9, 2), spec.tex_b),
+      *_b_burst(6, 8),
     )
     for dr in range(u_m):
       asm.emit(isam_f16(R(a_hr + dr, 0), R(10 + (dr // 2), (dr % 2) * 2), spec.tex_a))
@@ -2984,8 +3018,8 @@ def _assemble_gemm(spec: _GemmSpec, cl_abi: bool = True) -> tuple[list[int], int
             asm.emit(
               and_b_imm(R(1, 0), R(0, 2), 0x3FF),
               add_s_imm(R(0, 0), R(0, 0), spec.a_dk_x),
-              add_s_imm(R(0, 1), R(0, 1), spec.b_dk_x),
-              add_s_imm(R(0, 3), R(0, 3), spec.b_dk_x),
+              add_s_imm(R(0, 1), R(0, 1), b_dk_x),
+              add_s_imm(R(0, 3), R(0, 3), b_dk_x),
             )
           elif kk == 3 and dr == 1:
             asm.emit(cmps_eq_imm(R(1, 0), 0), add_s_imm(R(0, 2), R(0, 2), -1))
@@ -3000,8 +3034,8 @@ def _assemble_gemm(spec: _GemmSpec, cl_abi: bool = True) -> tuple[list[int], int
               asm.emit(
                 and_b_imm(R(1, 0), R(0, 2), 0x3FF),
                 add_s_imm(R(0, 0), R(0, 0), spec.a_dk_x),
-                add_s_imm(R(0, 1), R(0, 1), spec.b_dk_x),
-                add_s_imm(R(0, 3), R(0, 3), spec.b_dk_x),
+                add_s_imm(R(0, 1), R(0, 1), b_dk_x),
+                add_s_imm(R(0, 3), R(0, 3), b_dk_x),
               )
             elif pair == 2 and kk == 2 and dr == 2:
               asm.emit(cmps_eq_imm(R(1, 0), 0), add_s_imm(R(0, 2), R(0, 2), -1))
@@ -3013,8 +3047,10 @@ def _assemble_gemm(spec: _GemmSpec, cl_abi: bool = True) -> tuple[list[int], int
     # Add +1 back to r0.z to restore exact packed bits [31:10].
     asm.emit(add_s_imm(R(0, 2), R(0, 2), 1), nop(4))
   else:
+    b_unit = 2 if wide_b else 1
     k0, ax0, _, bx0 = spec.loops[0]
     k1, ax1, ay1, bx1 = spec.loops[1]
+    bx0, bx1 = bx0 // b_unit, bx1 // b_unit
     # Restore r0.z to (k0 - 1) + exact packed bits [31:10] and advance pointers by (mid_step - k0*inner_step)
     asm.add_imm(R(0, 2), R(0, 2), k0, tmp=R(1, 0))
     asm.add_imm(R(0, 0), R(0, 0), ax1 - k0 * ax0, tmp=R(1, 0))
@@ -3027,6 +3063,7 @@ def _assemble_gemm(spec: _GemmSpec, cl_abi: bool = True) -> tuple[list[int], int
     asm.emit(br_not_p0(loop_start - len(asm.code)))
     if len(spec.loops) >= 3:
       _k2, ax2, ay2, bx2 = spec.loops[2]
+      bx2 //= b_unit
       asm.emit(mov_imm_s32(R(1, 2), k1))
       asm.add_imm(R(0, 0), R(0, 0), ax2 - k1 * ax1, tmp=R(1, 0))
       asm.add_imm(R(0, 1), R(0, 1), bx2 - k1 * bx1, tmp=R(1, 0))
@@ -3602,17 +3639,46 @@ def try_compile_a6xx_gemm(src: str, lib: bytes) -> bytes | None:
   return bytes(b)
 
 
-def compile_ir3_gemm(src: str) -> bytes | None:
+def _can_widen_b(spec: _GemmSpec, width: int) -> bool:
+  """Whether B's texels always come in aligned pairs, so that two RGBA16F texels can be read as one RGBA32_UINT."""
+  if spec.u_n != 8 or width % 2 or any(b_dx % 2 for _, _, _, b_dx in spec.loops):
+    return False
+  if any(spec.b_kk_dx[i] % 2 or spec.b_kk_dx[i + 1] != spec.b_kk_dx[i] + 1 for i in (0, 2)):
+    return False
+  # the base is affine in the ids: even at 0 and after one step of each id is even everywhere
+  zero = dict.fromkeys(spec.dims, 0)
+  ids = [zero, *({**zero, d: 1} for d, n in spec.dims.items() if n > 1)]
+  return all(_eval_int_ast(x, env) % 2 == 0 for x in spec.b_base_x for env in ids)
+
+
+def _interleaved_order(dims: dict[str, int]) -> str:
+  """The order for `_reorder_ids` that deals the ids' bits out in turn, so neighbouring threads share rows of A and columns of B.
+
+  By default only lidx0 changes between neighbours. Then each read takes from as many cache lines as it can.
+  """
+  sizes = {n: dims.get(f"lidx{n}", 1) for n in "210"}
+  if any(s & (s - 1) for s in sizes.values()):
+    return ""
+  left = {n: s.bit_length() - 1 for n, s in sizes.items()}
+  return "".join(n for bit in range(max(left.values())) for n in "210" if bit < left[n])
+
+
+def compile_ir3_gemm(src: str, fp16_params: frozenset[int] = frozenset()) -> bytes | None:
   """The same A6xx GEMM binary in the container of tinygrad's IR3 compiler, so no Qualcomm compiler is involved.
 
   `src` is the kernel as tinygrad's OpenCL renderer writes it, only read for its structure.
-  Returns the library (tagged with `A6XX_T128_MERG_MAGIC`), or `None` for a kernel that is left to IR3.
+  `fp16_params` has the slots of the arguments stored as RGBA16F.
+  Returns the library, or `None` for a kernel that is left to IR3. It ends with a mask of the textures to bind as RGBA32_UINT
+  at half their width, and `A6XX_T128_MERG_MAGIC`.
   """
   spec = _parse_kernel(src)
   if spec is None:
     return None
+  textures = re.findall(r"read_only image2d_t data(\d+)_\d+_(\d+)_4", src)
+  slot_b, width_b = map(int, textures[spec.tex_b])
+  wide_b = spec.tex_a != spec.tex_b and slot_b in fp16_params and _can_widen_b(spec, width_b)
   try:
-    insns, fregs, hregs, shmem_bytes = _assemble_gemm(spec, cl_abi=False)
+    insns, fregs, hregs, shmem_bytes = _assemble_gemm(spec, cl_abi=False, wide_b=wide_b, order=_interleaved_order(spec.dims))
   except Exception:
     return None
   from tinygrad.runtime.autogen import mesa
@@ -3620,7 +3686,7 @@ def compile_ir3_gemm(src: str) -> bytes | None:
   code = struct.pack(f"<{len(insns)}Q", *insns)
   size = (len(code) + 127) & ~127
   code += struct.pack("<Q", end_op()) * ((size - len(code)) // 8)
-  n_tex = src[src.index("__kernel void ") :].split(")", 1)[0].count("read_only image2d_t")
+  n_tex = len(textures)
 
   v = mesa.struct_ir3_shader_variant()
   v.info.size = size
@@ -3633,4 +3699,5 @@ def compile_ir3_gemm(src: str) -> bytes | None:
   for i in range(n_tex):
     v.image_mapping.tex_to_image[i] = i
   v.num_uavs = n_tex + 1  # textures, and the image it writes
-  return bytes(v) + bytes(mesa.struct_ir3_const_state()) + code + A6XX_T128_MERG_MAGIC
+  wide = wide_b << spec.tex_b
+  return bytes(v) + bytes(mesa.struct_ir3_const_state()) + code + struct.pack("<I", wide) + A6XX_T128_MERG_MAGIC

@@ -9,8 +9,9 @@ if os.environ.get("OPENPILOT_QCOM_OPT") == "1":
   import tinygrad.runtime.support.compiler_qcom as compiler_qcom
   from tinygrad.codegen.opt import KernelOptError, Opt, OptOps
   from tinygrad.codegen.opt.postrange import Scheduler
+  from tinygrad.dtype import dtypes
   from tinygrad.helpers import IMAGE, prod
-  from tinygrad.uop.ops import AxisType, Ops, UOp
+  from tinygrad.uop.ops import AxisType, Ops, PatternMatcher, UOp, UPat
 
   from a6xx_gemm import A6XX_T128_MERG_MAGIC, compile_ir3_gemm, try_compile_a6xx_gemm
 
@@ -754,26 +755,200 @@ if os.environ.get("OPENPILOT_QCOM_OPT") == "1":
     },
   )(lambda b: mesa.nir_intrinsic_instr_create(b.shader, mesa.nir_intrinsic_barrier))
 
+  # tinygrad adds up a buffer's addresses in 64 bits, which the GPU has no instructions for: a dozen per address. ldg.a and stg.a
+  # add a 32-bit index, in units of the element, to the 64-bit base by themselves.
+  _load_global = nir.nir_instr(
+    nc=lambda n: n,
+    bs=lambda u: u.dtype.bitsize,
+    num_components=lambda n: n,
+    intrins=lambda u: {"ACCESS": mesa.ACCESS_CAN_REORDER, "ALIGN_MUL": u.dtype.itemsize},
+    srcs=lambda buf, off: [nir.nsrc(buf), nir.nsrc(off)],
+  )(lambda b, buf, off, u, n: mesa.nir_intrinsic_instr_create(b.shader, mesa.nir_intrinsic_load_global_ir3))
+
+  _store_global = nir.nir_instr(
+    has_def=False,
+    df=lambda buf: buf,
+    num_components=lambda val: val.num_components,
+    intrins=lambda itemsize: {"ALIGN_MUL": itemsize},
+    srcs=lambda val, buf, off: [nir.nsrc(val), nir.nsrc(buf), nir.nsrc(off)],
+  )(lambda b, buf, off, val, itemsize: mesa.nir_intrinsic_instr_create(b.shader, mesa.nir_intrinsic_store_global_ir3))
+
+  def _is_buffer(buf: UOp) -> bool:
+    return buf.op is Ops.PARAM and buf.addrspace is nir.AddrSpace.GLOBAL and not nir.is_image_shape(buf._shape)
+
+  def _split_offset(off: UOp) -> tuple[UOp | None, int]:
+    """`off` as an expression and a constant added to it"""
+    const = 0
+    while off.op in (Ops.CAST, Ops.ADD):
+      if off.op is Ops.ADD:
+        pair = next(((x, _const(c)) for x, c in (off.src, off.src[::-1]) if _const(c) is not None), None)
+        if pair is None:
+          break
+        off, const = pair[0], const + pair[1]
+      else:
+        off = off.src[0]
+    return off, const
+
+  def _vectorize(uops: list[UOp]) -> dict[UOp, tuple[list[UOp], int]]:
+    """Runs of four neighbouring elements that are all read, or all written, in one basic block: {access: (run, lane)}"""
+    runs: dict[UOp, tuple[list[UOp], int]] = {}
+    groups: dict[Any, dict[int, UOp]] = {}
+
+    def close(which: Any = None) -> None:
+      for key in [k for k in groups if which is None or which(k)]:
+        lanes = groups.pop(key)
+        for first in sorted(lanes):
+          run = [lanes.get(first + i) for i in range(4)]
+          if first % 4 == 0 and all(x is not None and x not in runs for x in run):
+            runs.update({cast(UOp, x): (cast(list[UOp], run), i) for i, x in enumerate(run)})
+
+    for u in uops:
+      if u.op in (Ops.RANGE, Ops.END, Ops.BACKEDGE, Ops.IF, Ops.ENDIF, Ops.BARRIER, Ops.AFTER):
+        close()
+      elif u.op in (Ops.LOAD, Ops.STORE) and u.src[0].op in (Ops.INDEX, Ops.SHRINK):
+        buf = u.src[0].src[0]
+        if not _is_buffer(buf):
+          continue
+        # what's written may be read under another name, so reads and writes never move past each other
+        close(lambda k, op=u.op: k[0] is not op)
+        scalar = (u if u.op is Ops.LOAD else u.src[1]).max_numel() == 1
+        expr, const = _split_offset(u.src[0].src[1])
+        if scalar and expr is not None:
+          groups.setdefault((u.op, buf, expr, u.src[2] if u.op is Ops.LOAD and len(u.src) > 2 else None), {}).setdefault(const, u)
+    close()
+    return runs
+
+  _orig_ir3_prerender = IR3Renderer.prerender
+
+  def _ir3_prerender(self: Any, uops: list[UOp]) -> None:
+    _orig_ir3_prerender(self, uops)
+    self.runs, self.run_loads, self.run_stores = _vectorize(uops), {}, {}
+
+  cast(Any, IR3Renderer).prerender = _ir3_prerender
+
+  def _const(u: UOp) -> Any:
+    while u.op is Ops.CAST:
+      u = u.src[0]
+    return u.val if u.op is Ops.CONST else None
+
+  def _with_const(u: UOp, op: Ops, val: float) -> UOp | None:
+    """`x` of `x op val`"""
+    if u.op is not op or len(u.src) != 2:
+      return None
+    return next((x for x, c in (u.src, u.src[::-1]) if _const(c) == val), None)
+
+  def _round_even_arg(u: UOp) -> UOp | None:
+    """`x` if `u` is how tinygrad writes round(x) with trunc, the same expression that _ROUND_EVEN_RE looks for."""
+    cond, up, down = u.src
+    if up.op is not Ops.WHERE or down.op is not Ops.WHERE or cond.op is not Ops.CMPEQ:
+      return None
+    t0, t1 = up.src[2], down.src[2]
+    if t0.op is not Ops.TRUNC or t1.op is not Ops.TRUNC:
+      return None
+    lo, hi = t0.src[0], t1.src[0]
+    x = _with_const(lo, Ops.ADD, -0.5)
+    if x is None or x.dtype != dtypes.float or _with_const(hi, Ops.ADD, 0.5) is not x:
+      return None
+    if up.src[0].op is not Ops.CMPLT or up.src[0].src != (t0, lo) or _with_const(up.src[1], Ops.ADD, 1.0) is not t0:
+      return None
+    if down.src[0].op is not Ops.CMPLT or down.src[0].src != (hi, t1) or _with_const(down.src[1], Ops.ADD, -1.0) is not t1:
+      return None
+    for pos, even in (cond.src, cond.src[::-1]):
+      if pos.op is Ops.CMPLT and even.op is Ops.CMPEQ and _const(pos.src[0]) == 0 and pos.src[1] is x:
+        for half_trunc, half in (even.src, even.src[::-1]):
+          if half_trunc.op is Ops.TRUNC and half_trunc.src[0] is half:
+            whole = _with_const(half, Ops.MUL, 0.5)
+            if whole is not None and whole.op is Ops.TRUNC and whole.src[0] is x:
+              return x
+    return None
+
+  def _global_index(ctx: Any, buf: UOp, off: UOp, lane: int = 0) -> Any:
+    """The 32-bit index, or None for one that mesa would put in the instruction, where it assumes 32-bit elements."""
+    if not _is_buffer(buf) or off.vmin == off.vmax:
+      return None
+    idx = nir.nalu(ctx.b, "u2u32", ctx.r[off])
+    return nir.nalu(ctx.b, "iadd", idx, nir.nimm(ctx.b, -lane, dtypes.int)) if lane else idx
+
+  def _lower_load(ctx: Any, x: UOp, buf: UOp, off: UOp, alt: UOp | None = None, gate: UOp | None = None) -> Any:
+    run, lane = ctx.runs.get(x, ([x], 0))
+    if run[0] not in ctx.run_loads or len(run) == 1:
+      if (idx := _global_index(ctx, buf, off, lane)) is None:
+        return None
+
+      def load() -> Any:
+        return _load_global(ctx.b, ctx.r[buf], idx, x, len(run) if len(run) > 1 else x.max_numel())
+
+      if len(run) == 1:
+        return load() if gate is None else nir.if_phi(ctx.b, ctx.r[gate], load, lambda: ctx.r[alt])
+      if gate is None:
+        ctx.run_loads[run[0]] = load()
+      else:
+        zero = nir.nimm(ctx.b, 0, x.dtype)
+        none = nir.nalu(ctx.b, "vec4", zero, zero, zero, zero)
+        ctx.run_loads[run[0]] = nir.if_phi(ctx.b, ctx.r[gate], load, lambda: none)
+    val = nir.nchannel(ctx.b, ctx.run_loads[run[0]], lane)
+    return val if gate is None else nir.nalu(ctx.b, "bcsel", ctx.r[gate], val, ctx.r[alt])
+
+  def _lower_store(ctx: Any, x: UOp, buf: UOp, off: UOp, val: UOp) -> Any:
+    run, lane = ctx.runs.get(x, ([x], 0))
+    if (idx := _global_index(ctx, buf, off, lane)) is None:
+      return None
+    if len(run) == 1:
+      return _store_global(ctx.b, ctx.r[buf], idx, ctx.r[val], buf.dtype.itemsize)
+    # the last one of a run writes them all
+    done = ctx.run_stores.setdefault(run[0], {})
+    done[lane] = ctx.r[val]
+    if len(done) < len(run):
+      return ctx.r[buf]
+    return _store_global(ctx.b, ctx.r[buf], idx, nir.nalu(ctx.b, "vec4", *(done[i] for i in range(4))), buf.dtype.itemsize)
+
+  def _lower_where(ctx: Any, u: UOp) -> Any:
+    return None if (x := _round_even_arg(u)) is None else nir.nalu(ctx.b, "fround_even", ctx.r[x])
+
+  def _lower_mul(ctx: Any, u: UOp) -> Any:
+    """A 32-bit multiply takes three instructions, one of numbers that fit in 24 bits takes one."""
+    if any(x.vmin < -(1 << 23) or x.vmax >= 1 << 23 for x in u.src):
+      return None
+    return nir.nalu(ctx.b, "imul24", *(ctx.r[x] for x in u.src))
+
+  _mem = UPat((Ops.INDEX, Ops.SHRINK), src=(UPat.var("buf"), UPat.var("off")), allow_any_len=True)
+  cast(Any, IR3Renderer).def_rewrite = (
+    PatternMatcher(
+      [
+        (UPat(Ops.LOAD, src=(_mem, UPat.var("alt"), UPat.var("gate")), name="x"), _lower_load),
+        (UPat(Ops.LOAD, src=(_mem,), name="x"), _lower_load),
+        (UPat(Ops.STORE, src=(_mem, UPat.var("val")), name="x"), _lower_store),
+        (UPat(Ops.WHERE, name="u"), _lower_where),
+        (UPat(Ops.MUL, dtype=dtypes.int, name="u"), _lower_mul),
+      ]
+    )
+    + IR3Renderer.def_rewrite
+  )
+
   class _NotAGemm(Exception):
     pass
 
   class _GemmCompiler:
+    def __init__(self, fp16_params: frozenset[int]) -> None:
+      self.fp16_params = fp16_params
+
     def compile_cached(self, src: str) -> bytes:
-      if (lib := compile_ir3_gemm(src)) is None:
+      if (lib := compile_ir3_gemm(src, self.fp16_params)) is None:
         raise _NotAGemm
       return lib
 
   class _GemmRenderer(QCOMCLRenderer):
-    def __init__(self, target: Any) -> None:
+    def __init__(self, target: Any, fp16_params: frozenset[int]) -> None:
       OpenCLRenderer.__init__(self, target)
-      self.compiler = cast(Any, _GemmCompiler())
+      self.compiler = cast(Any, _GemmCompiler(fp16_params))
 
   _orig_do_to_program = codegen.do_to_program
 
   def _qcom_do_to_program(ast: UOp, renderer: Any) -> UOp:
     if isinstance(renderer, IR3Renderer) and ast.op is Ops.SINK and os.environ.get("OPENPILOT_A6XX_GEMM", "1") != "0":
       try:
-        return _orig_do_to_program(ast, _GemmRenderer(renderer.target))
+        fp16_params = frozenset(u.arg.slot for u in ast.toposort() if u.op is Ops.PARAM and u.dtype == dtypes.half)
+        return _orig_do_to_program(ast, _GemmRenderer(renderer.target, fp16_params))
       except _NotAGemm:
         pass
     return _orig_do_to_program(ast, renderer)
@@ -787,6 +962,8 @@ if os.environ.get("OPENPILOT_QCOM_OPT") == "1":
     is_t128m = isinstance(obj.lib, (bytes, bytearray)) and obj.lib.endswith(A6XX_T128_MERG_MAGIC)
     self._a6xx_t128_merg = is_t128m
     _orig_pd_init(self, dev, obj)
+    # which textures an IR3 GEMM reads two RGBA16F texels at a time
+    self._a6xx_wide_tex = int.from_bytes(obj.lib[: -len(A6XX_T128_MERG_MAGIC)][-4:], "little") if is_t128m and self.NIR else 0
     if is_t128m:
       eff = max(1, self.fregs, (self.hregs + 1) // 2)
       self.max_threads = min(1024, ((384 * 32) // (eff * 128)) * 128)
@@ -798,6 +975,24 @@ if os.environ.get("OPENPILOT_QCOM_OPT") == "1":
   # redundant WFI / cache / static regs.
   _orig_cntl0 = ops_qcom.qreg.a6xx_sp_cs_cntl_0
   _orig_wge = ops_qcom.qreg.a6xx_sp_cs_wge_cntl
+  _orig_tex0 = ops_qcom.qreg.a6xx_tex_const_0
+  _orig_tex1 = ops_qcom.qreg.a6xx_tex_const_1
+
+  def _wide_tex_regs(mask: int) -> tuple[Any, Any]:
+    """Texture descriptors in qcom_kernargs' order, where those in `mask` become RGBA32_UINT at half the width."""
+    n_tex, wide = 0, False
+
+    def tex0(*a: Any, **kw: Any) -> Any:
+      nonlocal n_tex, wide
+      # written images have the same descriptor without a swizzle, and aren't counted
+      wide = bool(a) and bool(mask >> n_tex & 1)
+      n_tex += bool(a)
+      return _orig_tex0(*a, **(kw | {"fmt": ops_qcom.mesa.FMT6_32_32_32_32_UINT} if wide else kw))
+
+    def tex1(*a: Any, **kw: Any) -> Any:
+      return _orig_tex1(*a, **(kw | {"width": kw["width"] // 2} if wide else kw))
+
+    return tex0, tex1
 
   _STATIC_CS_REGS = {
     ops_qcom.mesa.REG_A6XX_SP_CS_TSIZE,
@@ -811,6 +1006,23 @@ if os.environ.get("OPENPILOT_QCOM_OPT") == "1":
 
   # Kernels that spill share the device's one private-memory stack, so two of them must never run at the same time
   _PVTMEM = (object(), 0, 1)
+
+  def _wants_thread128(prg: Any, call: Any) -> bool:
+    """Whether an IR3 kernel is a plain shuffle of one or two images, which 128 threads at a time do faster than 64.
+
+    What calculates more, loops or branches is as fast or slower that way.
+    """
+    if len(prg.src) < 4 or prod(prg.arg.launch_dims(call)[1]) <= 64:
+      return False
+    images: set[UOp] = set()
+    for u in prg.src[0].toposort():
+      if u.op in (Ops.RANGE, Ops.REDUCE, Ops.IF, Ops.BUFFER):
+        return False
+      if u.op is Ops.LOAD:
+        if len(u.src) > 1 or not ops_qcom.is_image_shape(u.src[0].src[0]._shape):
+          return False
+        images.add(u.src[0].src[0])
+    return 1 <= len(images) <= 2
 
   def _dt_interval(addr_uop: Any, sig: Any) -> tuple[Any, int, int] | None:
     if addr_uop.op is not Ops.GETADDR or not addr_uop.src:
@@ -980,11 +1192,17 @@ if os.environ.get("OPENPILOT_QCOM_OPT") == "1":
             ops_qcom.qcom_cache_flush = lambda _devs: []
             inited_nir = data.NIR
 
+          is_shuffle = not is_t128m and ops_qcom.qcom_build_program(prg, ctx)[0].NIR and _wants_thread128(prg, call)
           if is_t128m:
             ops_qcom.qreg.a6xx_sp_cs_cntl_0 = (
               lambda *a, **kw: _orig_cntl0(*a, **(kw | {"threadsize": ops_qcom.mesa.THREAD128}))
               | ops_qcom.mesa.A6XX_SP_CS_CNTL_0_MERGEDREGS
             )
+            ops_qcom.qreg.a6xx_sp_cs_wge_cntl = lambda *a, **kw: _orig_wge(*a, **(kw | {"threadsize": ops_qcom.mesa.THREAD128}))
+            if wide_tex := ops_qcom.qcom_build_program(prg, ctx)[0]._a6xx_wide_tex:
+              ops_qcom.qreg.a6xx_tex_const_0, ops_qcom.qreg.a6xx_tex_const_1 = _wide_tex_regs(wide_tex)
+          elif is_shuffle:
+            ops_qcom.qreg.a6xx_sp_cs_cntl_0 = lambda *a, **kw: _orig_cntl0(*a, **(kw | {"threadsize": ops_qcom.mesa.THREAD128}))
             ops_qcom.qreg.a6xx_sp_cs_wge_cntl = lambda *a, **kw: _orig_wge(*a, **(kw | {"threadsize": ops_qcom.mesa.THREAD128}))
           try:
             out.extend(ops_qcom.qcom_exec(ctx, call, prg))
@@ -999,9 +1217,11 @@ if os.environ.get("OPENPILOT_QCOM_OPT") == "1":
               ops_qcom.pkt4 = _orig_pkt4
               ops_qcom.pkt7 = _orig_pkt7
               ops_qcom.qcom_cache_flush = _orig_qcf
-            if is_t128m:
+            if is_t128m or is_shuffle:
               ops_qcom.qreg.a6xx_sp_cs_cntl_0 = _orig_cntl0
               ops_qcom.qreg.a6xx_sp_cs_wge_cntl = _orig_wge
+              ops_qcom.qreg.a6xx_tex_const_0 = _orig_tex0
+              ops_qcom.qreg.a6xx_tex_const_1 = _orig_tex1
         else:
           if dep_mode > 0 and u.op is not Ops.PARAM:
             is_wait_or_ts = u.op is Ops.BACKEDGE or (
