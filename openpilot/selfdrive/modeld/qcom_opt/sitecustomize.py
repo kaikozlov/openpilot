@@ -12,7 +12,7 @@ if os.environ.get("OPENPILOT_QCOM_OPT") == "1":
   from tinygrad.helpers import IMAGE, prod
   from tinygrad.uop.ops import AxisType, Ops, UOp
 
-  from a6xx_gemm import A6XX_T128_MERG_MAGIC, try_compile_a6xx_gemm
+  from a6xx_gemm import A6XX_T128_MERG_MAGIC, compile_ir3_gemm, try_compile_a6xx_gemm
 
   _orig_heur = heur.hand_coded_optimizations
 
@@ -734,15 +734,57 @@ if os.environ.get("OPENPILOT_QCOM_OPT") == "1":
 
   cast(Any, compiler_qcom.QCOMCompiler).compile_cached = _qcom_compile_cached
 
+  # With IR3, the GEMM kernels keep the same hand-scheduled ISA. Their structure is read from the OpenCL text, which tinygrad
+  # renders itself, and no Qualcomm compiler is loaded. Every other kernel goes through IR3.
+  import tinygrad.codegen as codegen
+  from tinygrad.renderer.cstyle import OpenCLRenderer, QCOMCLRenderer
+  import tinygrad.renderer.nir as nir
+  from tinygrad.renderer.nir import IR3Renderer
+  from tinygrad.runtime.autogen import mesa
+
+  # tinygrad's NIR barrier only makes the threads wait for each other. Without the memory part, mesa emits no fence for local
+  # memory, and now and then a thread reads what was there before its neighbours' writes arrived.
+  cast(Any, nir).nbarrier = nir.nir_instr(
+    has_def=False,
+    intrins={
+      "EXECUTION_SCOPE": mesa.SCOPE_WORKGROUP,
+      "MEMORY_SCOPE": mesa.SCOPE_WORKGROUP,
+      "MEMORY_SEMANTICS": mesa.NIR_MEMORY_ACQ_REL,
+      "MEMORY_MODES": mesa.nir_var_mem_shared,
+    },
+  )(lambda b: mesa.nir_intrinsic_instr_create(b.shader, mesa.nir_intrinsic_barrier))
+
+  class _NotAGemm(Exception):
+    pass
+
+  class _GemmCompiler:
+    def compile_cached(self, src: str) -> bytes:
+      if (lib := compile_ir3_gemm(src)) is None:
+        raise _NotAGemm
+      return lib
+
+  class _GemmRenderer(QCOMCLRenderer):
+    def __init__(self, target: Any) -> None:
+      OpenCLRenderer.__init__(self, target)
+      self.compiler = cast(Any, _GemmCompiler())
+
+  _orig_do_to_program = codegen.do_to_program
+
+  def _qcom_do_to_program(ast: UOp, renderer: Any) -> UOp:
+    if isinstance(renderer, IR3Renderer) and ast.op is Ops.SINK and os.environ.get("OPENPILOT_A6XX_GEMM", "1") != "0":
+      try:
+        return _orig_do_to_program(ast, _GemmRenderer(renderer.target))
+      except _NotAGemm:
+        pass
+    return _orig_do_to_program(ast, renderer)
+
+  cast(Any, codegen).do_to_program = _qcom_do_to_program
+
   # Hook QCOMProgramData.__init__ so max_threads accounts for MERGEDREGS aliasing
   _orig_pd_init = ops_qcom.QCOMProgramData.__init__
 
   def _qcom_pd_init(self: Any, dev: str, obj: Any) -> None:
-    is_t128m = (
-      not isinstance(ops_qcom.Device.renderer_for(dev), ops_qcom.IR3Renderer)
-      and isinstance(obj.lib, (bytes, bytearray))
-      and obj.lib.endswith(A6XX_T128_MERG_MAGIC)
-    )
+    is_t128m = isinstance(obj.lib, (bytes, bytearray)) and obj.lib.endswith(A6XX_T128_MERG_MAGIC)
     self._a6xx_t128_merg = is_t128m
     _orig_pd_init(self, dev, obj)
     if is_t128m:
@@ -766,6 +808,9 @@ if os.environ.get("OPENPILOT_QCOM_OPT") == "1":
     ops_qcom.mesa.REG_A6XX_TPL1_DBG_ECO_CNTL,
     ops_qcom.mesa.REG_A6XX_SP_REG_PROG_ID_0,
   }
+
+  # Kernels that spill share the device's one private-memory stack, so two of them must never run at the same time
+  _PVTMEM = (object(), 0, 1)
 
   def _dt_interval(addr_uop: Any, sig: Any) -> tuple[Any, int, int] | None:
     if addr_uop.op is not Ops.GETADDR or not addr_uop.src:
@@ -877,6 +922,8 @@ if os.environ.get("OPENPILOT_QCOM_OPT") == "1":
             r_ivs = [_dt_interval(kargs[i], data.signature[i]) for i in r_slots if i < len(kargs)]
             w_ivs = [_dt_interval(kargs[i], data.signature[i]) for i in w_slots if i < len(kargs)]
             w_has_glob = any(not ops_qcom.is_image_shape(data.signature[i][3]) for i in w_slots if i < len(kargs))
+            if data.pvtmem:
+              w_ivs.append(_PVTMEM)
 
             raw_uav = _dt_overlaps(r_ivs, w_uav)
             raw_glob = _dt_overlaps(r_ivs, w_glob)
@@ -1025,6 +1072,8 @@ if os.environ.get("OPENPILOT_QCOM_OPT") == "1":
         r_ivs = [_dt_interval(kargs[i], data.signature[i]) for i in r_slots if i < len(kargs)]
         w_ivs = [_dt_interval(kargs[i], data.signature[i]) for i in w_slots if i < len(kargs)]
         w_has_glob = any(not ops_qcom.is_image_shape(data.signature[i][3]) for i in w_slots if i < len(kargs))
+        if data.pvtmem:
+          w_ivs.append(_PVTMEM)
 
         raw_uav = _dt_overlaps(r_ivs, self._dt_w_uav)
         raw_glob = _dt_overlaps(r_ivs, self._dt_w_glob)

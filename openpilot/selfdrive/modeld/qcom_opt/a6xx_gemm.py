@@ -2111,8 +2111,11 @@ def _emit_hr_gather_dag(
   return True
 
 
-def _assemble_gemm(spec: _GemmSpec) -> tuple[list[int], int, int, int]:
-  """Assemble A6xx machine code for `spec`. Returns `(insns, fregs, hregs, shmem_bytes)`."""
+def _assemble_gemm(spec: _GemmSpec, cl_abi: bool = True) -> tuple[list[int], int, int, int]:
+  """Assemble A6xx machine code for `spec`. Returns `(insns, fregs, hregs, shmem_bytes)`.
+
+  `cl_abi`: an OpenCL dispatch (CP_RUN_OPENCL) adds the group offsets in c7.xyz. CP_EXEC_CS, which IR3 kernels use, has none.
+  """
   asm = _A6xxAsm()
   u_m, u_n = spec.u_m, spec.u_n
   is_8x8 = u_m == 8 and u_n == 8
@@ -2189,11 +2192,11 @@ def _assemble_gemm(spec: _GemmSpec) -> tuple[list[int], int, int, int]:
     mov_f32(R(3, 2), 0xD1) if "gidx2" in spec.dims else mov_imm_s32(R(3, 2), 0),
     nop(5),
   )
-  if "gidx0" in spec.dims:
+  if cl_abi and "gidx0" in spec.dims:
     asm.emit(add_s_const(R(3, 0), R(3, 0), 0x1C))
-  if "gidx1" in spec.dims:
+  if cl_abi and "gidx1" in spec.dims:
     asm.emit(add_s_const(R(3, 1), R(3, 1), 0x1D))
-  if "gidx2" in spec.dims:
+  if cl_abi and "gidx2" in spec.dims:
     asm.emit(add_s_const(R(3, 2), R(3, 2), 0x1E))
   asm.emit(nop(5))
   id_regs = {
@@ -3054,11 +3057,11 @@ def _assemble_gemm(spec: _GemmSpec) -> tuple[list[int], int, int, int]:
     mov_f32(R(1, 2), 0xD1) if "gidx2" in spec.dims else mov_imm_s32(R(1, 2), 0),
     nop(5),
   )
-  if "gidx0" in spec.dims:
+  if cl_abi and "gidx0" in spec.dims:
     asm.emit(add_s_const(R(1, 0), R(1, 0), 0x1C))
-  if "gidx1" in spec.dims:
+  if cl_abi and "gidx1" in spec.dims:
     asm.emit(add_s_const(R(1, 1), R(1, 1), 0x1D))
-  if "gidx2" in spec.dims:
+  if cl_abi and "gidx2" in spec.dims:
     asm.emit(add_s_const(R(1, 2), R(1, 2), 0x1E))
   for lname, sh, mask in lidx_layout:
     dst = ep_id_regs[lname]
@@ -3597,3 +3600,37 @@ def try_compile_a6xx_gemm(src: str, lib: bytes) -> bytes | None:
   # (never overlaps code section because QCOMProgramData slices lib[ofs : ofs + sz]!)
   b.extend(A6XX_T128_MERG_MAGIC)
   return bytes(b)
+
+
+def compile_ir3_gemm(src: str) -> bytes | None:
+  """The same A6xx GEMM binary in the container of tinygrad's IR3 compiler, so no Qualcomm compiler is involved.
+
+  `src` is the kernel as tinygrad's OpenCL renderer writes it, only read for its structure.
+  Returns the library (tagged with `A6XX_T128_MERG_MAGIC`), or `None` for a kernel that is left to IR3.
+  """
+  spec = _parse_kernel(src)
+  if spec is None:
+    return None
+  try:
+    insns, fregs, hregs, shmem_bytes = _assemble_gemm(spec, cl_abi=False)
+  except Exception:
+    return None
+  from tinygrad.runtime.autogen import mesa
+
+  code = struct.pack(f"<{len(insns)}Q", *insns)
+  size = (len(code) + 127) & ~127
+  code += struct.pack("<Q", end_op()) * ((size - len(code)) // 8)
+  n_tex = src[src.index("__kernel void ") :].split(")", 1)[0].count("read_only image2d_t")
+
+  v = mesa.struct_ir3_shader_variant()
+  v.info.size = size
+  v.info.max_reg, v.info.max_half_reg = fregs - 1, hregs - 1
+  v.info.double_threadsize = v.mergedregs = True
+  v.branchstack = 4 if spec.splitk_lidx is not None else 2
+  v.shared_size = shmem_bytes
+  v.cs.work_group_id, v.cs.local_invocation_id = 0xCF, 0  # r51.w, r0.x
+  v.image_mapping.num_tex = n_tex
+  for i in range(n_tex):
+    v.image_mapping.tex_to_image[i] = i
+  v.num_uavs = n_tex + 1  # textures, and the image it writes
+  return bytes(v) + bytes(mesa.struct_ir3_const_state()) + code + A6XX_T128_MERG_MAGIC
