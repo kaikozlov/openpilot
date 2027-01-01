@@ -218,6 +218,7 @@ class MiciHomeLayout(Widget):
     self._arm_pill = ArmPill()
     self._on_navigation_click: Callable | None = None
     self._on_arm_click: Callable | None = None
+    self._arm_pressed = False
 
     self._status_bar_layout = HBoxLayout([
       IconWidget("icons_mici/settings.png", (48, 48), opacity=0.9),
@@ -265,10 +266,14 @@ class MiciHomeLayout(Widget):
     self._alert_count_callback = alert_count_callback
     self._alerts_pill.set_alert_count_callback(alert_count_callback, alert_icon_callback)
 
+  def _handle_mouse_press(self, mouse_pos: MousePos):
+    super()._handle_mouse_press(mouse_pos)
+    self._arm_pressed = self._arm_pill.touched(mouse_pos)  # not a swipe that ends there
+
   def _handle_mouse_release(self, mouse_pos: MousePos):
     if self._on_navigation_click and self._navigation_pill.touched(mouse_pos):
       self._on_navigation_click()
-    elif self._on_arm_click and self._arm_pill.touched(mouse_pos):
+    elif self._on_arm_click and self._arm_pressed and self._arm_pill.touched(mouse_pos):
       self._on_arm_click()
     elif mouse_pos.x - self.rect.x > self.rect.width - ALERTS_ZONE_WIDTH:
       if self._on_alerts_click and self._alert_count_callback and self._alert_count_callback() > 0:
