@@ -23,6 +23,8 @@ from typing import Any, cast
 # Magic tag embedded in unused header padding of patched QCOM libs so QCOMProgramData
 # knows to enable THREAD128 + MERGEDREGS when encoding SP_CS_CNTL_0 / SP_CS_WGE_CNTL.
 A6XX_T128_MERG_MAGIC = b"TG_A6XX_T128M!"
+# and in the mask of textures to bind as RGBA32_UINT that comes before it, the bit of the image that is written
+WIDE_OUT = 1 << 15
 
 # ---------------------------------------------------------------------------
 # A6xx ISA encoders (verified against Mesa ir3 disas_adreno on Adreno 630)
@@ -201,6 +203,28 @@ def mad_f16_vec4(dst_hr: int, s0_hr: int, s1_hr: int, s2_hr: int, sy: bool = Fal
   return mad_f16_rpt3(dst_hr, s0_hr, s1_hr, s2_hr, sy=sy, ss=ss) | (1 << 43)
 
 
+def f16_of_f32(dst_h: int, src: int, scale: int, t: int) -> list[list[int]]:
+  """Four half floats like an image write makes them from floats: toward zero, and with the ones below 2^-14, which a cov makes zero.
+
+  `t` is a full register for temporary results, and `scale` has 2^24. Each step needs the results of the one before.
+  """
+  cov = (1 << 61) | (1 << 50) | (1 << 43) | (3 << 40)
+  h, big = 2 * t, 2 * t + 4
+
+  def half(opc: int, dst: int, s0: int, s1: int) -> int:
+    return (1 << 62) | (opc << 53) | (1 << 43) | (3 << 40) | (dst << 32) | (s1 << 16) | s0
+
+  return [
+    [mul_f32_vec4(t, src | 1 << 15, scale, s1_vec=False)],
+    # the bits of a small one are its size in steps of 2^-24, and larger ones stay above 1023
+    [cov | (2 << 46) | (dst_h << 32) | t],
+    [cov | (h << 32) | src, half(0x37, big, dst_h, 10) | (1 << 29)],
+    [half(0x1D, dst_h, dst_h, h) | (1 << 51)],
+    # sel.b16: the cov's bits if it isn't small, and otherwise its sign with the others
+    [(3 << 61) | (8 << 55) | (1 << 43) | (big << 47) | (3 << 40) | (dst_h << 32) | (1 << 29) | (dst_h << 16) | (1 << 15) | h],
+  ]
+
+
 def isam_f16(dst_hr: int, coord_r: int, tex_idx: int) -> int:
   return (0xA0000F00 << 32) | (dst_hr << 32) | (tex_idx << 25) | (coord_r << 1) | 1
 
@@ -337,6 +361,10 @@ def sel_b32_vec4(
 
 def stib_f32_4(val_r: int, coord_r: int, ibo_idx: int = 0) -> int:
   return (0xC0220000 << 32) | (val_r << 32) | (coord_r << 24) | 0x00677A00 | ibo_idx
+
+
+def stib_u32_4(val_r: int, coord_r: int, ibo_idx: int = 0) -> int:
+  return stib_f32_4(val_r, coord_r, ibo_idx) | (1 << 50)
 
 
 # ---------------------------------------------------------------------------
@@ -1419,7 +1447,7 @@ def _regs_of(x: int) -> tuple[list[tuple[int, ...]], list[list[tuple[int, ...]]]
     return [regs(dst, full, 4)], [[regs(x >> 1 & 0xFF, True, 2)]], full, 1
   if hi & 0xFFFFFF00 == 0xC0460000:  # ldl.u32
     return [regs(dst, True, x >> 24 & 7)], [[regs(x >> 14 & 0xFF, True)]], True, 1
-  if hi & 0xFFFFFF00 == 0xC0220000:  # stib, which only reads
+  if hi & 0xFFFBFF00 == 0xC0220000:  # stib, which only reads
     return [], [[regs(dst, True, 4)], [regs(x >> 24 & 0xFF, True, 2)]], True, 1
   return None
 
@@ -2884,11 +2912,13 @@ def _assemble_gemm(
   order: str = "",
   wave: _WaveConst | _RowConst | None = None,
   half_tex: frozenset[int] = frozenset(),
+  wide_out: bool = False,
 ) -> tuple[list[int], int, int, int]:
   """Assemble A6xx machine code for `spec`. Returns `(insns, fregs, hregs, shmem_bytes)`.
 
   `cl_abi`: an OpenCL dispatch (CP_RUN_OPENCL) adds the group offsets in c7.xyz. CP_EXEC_CS, which IR3 kernels use, has none.
   `wide_b`: B's texture is bound as RGBA32_UINT at half the width, so kk=0,1 and kk=2,3 are read in one go.
+  `wide_out`: so is the written image, and the eight results of a thread are written two at a time once all are there.
   """
   asm = _A6xxAsm()
   u_m, u_n = spec.u_m, spec.u_n
@@ -4134,7 +4164,7 @@ def _assemble_gemm(
 
   # Fast path A: cached `isam_f16` `rd_gather` epilogue (e.g. FastViT fc2: cuts 32 (sy) -> 4 (sy), 1781 -> ~480 insns!)
   hr_gather_done = False
-  if any(vg for _, _, _, vg, _ in wr_meta) and all(
+  if not wide_out and any(vg for _, _, _, vg, _ in wr_meta) and all(
     vm is not None and len(vg) == 1 and len(rds) <= 2 for _, _, rds, vg, vm in wr_meta
   ):
     ep_start_len = len(asm.code)
@@ -4227,6 +4257,18 @@ def _assemble_gemm(
       asm.emit(isam_f16(R(pre_hr[rn], 0), R(pre_hr[rn], 0) // 2, spec.ep_reads[rn].tex_idx))
     pre_wait = bool(names)
 
+  def _put(wr: _ImgWrite) -> None:
+    """Writes the result in `out_r`, or keeps it where its sum was."""
+    if wide_out:
+      rr, hn = _acc_group(spec, wr)
+      asm.emit(nop(3, ss=True))
+      for step in f16_of_f32(R(acc_lo_hr + hn * (acc_hi_hr - acc_lo_hr) + rr, 0), R(out_r, 0), R(crd_r, 0), R(acc_f32_r, 0)):
+        asm.emit(*step, nop(5))
+    else:
+      asm.emit(nop(5, ss=True), stib_f32_4(R(out_r, 0), R(crd_r, 0), 0), nop(0, ss=True))
+
+  if wide_out:
+    asm.emit(mov_imm_f32(R(crd_r, 0), 2.0**24))
   wi = 0
   while not hr_gather_done and wi < len(wr_meta):
     # Fast path B: batch 4 consecutive simple `acc + unique_bias` writes (e.g. Q@K^T mask add: 4x fewer (sy) stalls!)
@@ -4276,7 +4318,8 @@ def _assemble_gemm(
       _preload(wr_meta[wi:])
     wr, needed_bufs, needed_reads, v_gathers, vmatch = wr_meta[wi]
     wi += 1
-    _step_wr_coord(wr, prev_wr, set(cached_rds.values()))
+    if not wide_out:
+      _step_wr_coord(wr, prev_wr, set(cached_rds.values()))
     prev_wr = wr
 
     # Evict cached reads no longer needed by this write (or any future write)
@@ -4365,14 +4408,16 @@ def _assemble_gemm(
           cached_rds.clear()
           clobbered_crd = True
       if vec_ok:
-        if clobbered_crd:
+        if clobbered_crd and wide_out:
+          asm.emit(mov_imm_f32(R(crd_r, 0), 2.0**24))
+        elif clobbered_crd:
           # Recompute (ox, oy) into r(crd_r).xy without clobbering r(out_r)
           c_temps = [R(0, 2), R(1, 3), R(crd_r, 2), R(crd_r, 3)] + [
             R(r, c) for r in (B + 2, B + 3, B + 4, B + 5) for c in range(4)
           ]
           asm.eval_int(wr.x_ast, R(crd_r, 0), ep_id_regs, c_temps)
           asm.eval_int(wr.y_ast, R(crd_r, 1), ep_id_regs, c_temps)
-        asm.emit(nop(5, ss=True), stib_f32_4(R(out_r, 0), R(crd_r, 0), 0), nop(0, ss=True))
+        _put(wr)
 
     if not vec_ok:
       # Fallback: general scalar epilogue (evicts cache because scalar f_temps may reuse B+3..B+5)
@@ -4412,7 +4457,20 @@ def _assemble_gemm(
           asm.emit(nop(3))
           cse[nm] = t_reg
         asm.eval_f32(lane_ast, R(out_r, li), acc_regs, rd_regs, spec.ep_float_defs, rem_temps, cse)
-      asm.emit(nop(5, ss=True), stib_f32_4(R(out_r, 0), R(crd_r, 0), 0), nop(0, ss=True))
+      _put(wr)
+
+  if wide_out:
+    # a wave's rows are all in lines of their own, and the L2 cache takes 16 bytes of a line as fast as 8
+    first_wr = min(spec.writes, key=lambda w: _eval_int_ast(w.x_ast, dict.fromkeys(spec.dims, 0)))
+    at = [R(B + i // 2, 2 * (i % 2)) for i in range(4)]
+    temps = [R(0, 2), R(1, 3)] + [R(r, c) for r in (B + 2, B + 3, B + 4, B + 5) for c in range(4)]
+    asm.eval_int(first_wr.x_ast, at[0], ep_id_regs, temps)
+    asm.eval_int(first_wr.y_ast, at[0] + 1, ep_id_regs, temps)
+    asm.emit(nop(5), shr_b_imm(at[0], at[0], 1), nop(5))
+    for i in range(1, 4):
+      asm.emit(add_s_imm(at[i], at[0], i), add_s_imm(at[i] + 1, at[0] + 1, 0))
+    asm.emit(nop(5))
+    asm.emit(*(stib_u32_4(R(acc_lo_hr // 2 + i, 0), at[i]) for i in range(4)))
 
   # everything after the last branch or barrier, once what the loop left running is done
   first = 1 + max(i for i, x in enumerate(asm.code) if x >> 61 == 7 or (x >> 61 == 0 and x >> 52 & 0xFF))
@@ -4499,6 +4557,36 @@ def _can_widen_b(spec: _GemmSpec, width: int) -> bool:
   return all(_eval_int_ast(x, env) % 2 == 0 for x in spec.b_base_x for env in ids)
 
 
+def _acc_group(spec: _GemmSpec, wr: _ImgWrite) -> tuple[int, int] | None:
+  """The row and column group of the sums that `wr` is made from, if it's only one."""
+  bufs: set[int] = set()
+  for lane in wr.lane_asts:
+    _collect_refs(lane, spec.ep_float_defs, bufs, set())
+  groups = {spec.buf_map[b][:2] for b in bufs}
+  return groups.pop() if len(groups) == 1 else None
+
+
+def _can_widen_out(spec: _GemmSpec, width: int) -> bool:
+  """Whether a thread's eight RGBA16F texels are next to each other from an even one on, each made from its own sums.
+
+  If so, puts the sums in the same order.
+  """
+  zero = dict.fromkeys(spec.dims, 0)
+  ws = sorted(spec.writes, key=lambda w: _eval_int_ast(w.x_ast, zero))
+  ax = _affine(ws[0].x_ast, spec.dims)
+  if width % 2 or len(ws) != 8 or ax is None or ax[0] % 2 or any(c % 2 for c in ax[1].values()):
+    return False
+  if any((_const_diff(w.x_ast, ws[0].x_ast, spec.dims), _const_diff(w.y_ast, ws[0].y_ast, spec.dims)) != (i, 0) for i, w in enumerate(ws)):
+    return False
+  order = [_acc_group(spec, w) for w in ws]
+  if set(order) != {(0, h) for h in range(8)}:
+    return False
+  hs = [h for _, h in order]
+  spec.b_base_x, spec.b_base_y = ([b[h] for h in hs] for b in (spec.b_base_x, spec.b_base_y))
+  spec.buf_map = {b: (r, hs.index(h), lane) for b, (r, h, lane) in spec.buf_map.items()}
+  return True
+
+
 def _interleaved_order(dims: dict[str, int]) -> str:
   """The order for `_reorder_ids` that deals the ids' bits out in turn, so neighbouring threads share rows of A and columns of B.
 
@@ -4517,7 +4605,8 @@ def compile_ir3_gemm(src: str, fp16_params: frozenset[int] = frozenset()) -> byt
   `src` is the kernel as tinygrad's OpenCL renderer writes it, only read for its structure.
   `fp16_params` has the slots of the arguments stored as RGBA16F.
   Returns the library, or `None` for a kernel that is left to IR3. It ends with a mask of the textures to bind as RGBA32_UINT
-  at half their width, in its high half one more than the slot of the argument that is read as UBO 0, and `A6XX_T128_MERG_MAGIC`.
+  at half their width, `WIDE_OUT` if the written image is too, in its high half one more than the slot of the argument that is read as
+  UBO 0, and `A6XX_T128_MERG_MAGIC`.
   """
   spec = _parse_kernel(src)
   if spec is None:
@@ -4525,6 +4614,9 @@ def compile_ir3_gemm(src: str, fp16_params: frozenset[int] = frozenset()) -> byt
   textures = re.findall(r"read_only image2d_t data(\d+)_\d+_(\d+)_4", src)
   slot_b, width_b = map(int, textures[spec.tex_b])
   slot_a, width_a = map(int, textures[spec.tex_a])
+  # the only image that is written
+  slot_out, width_out = map(int, re.findall(r"write_only image2d_t data(\d+)_\d+_(\d+)_4", src)[0])
+  wide_out = (spec.u_m, spec.u_n) == (1, 32) and slot_out in fp16_params and _can_widen_out(spec, width_out)
   wave: _WaveConst | _RowConst | None = None
   if {slot_a, slot_b} <= fp16_params:
     wave = _plan_row_const(spec, width_a, width_b) if spec.u_m >= 12 else _plan_wave_const(spec, width_a, width_b)
@@ -4534,7 +4626,7 @@ def compile_ir3_gemm(src: str, fp16_params: frozenset[int] = frozenset()) -> byt
   wide_b = spec.tex_a != spec.tex_b and slot_b in fp16_params and _can_widen_b(spec, width_b)
   try:
     if wave is not None:
-      insns, fregs, hregs, shmem_bytes = _assemble_gemm(spec, cl_abi=False, wave=wave, half_tex=half_tex)
+      insns, fregs, hregs, shmem_bytes = _assemble_gemm(spec, cl_abi=False, wave=wave, half_tex=half_tex, wide_out=wide_out)
     else:
       insns, fregs, hregs, shmem_bytes = _assemble_gemm(spec, cl_abi=False, wide_b=wide_b, order=_interleaved_order(spec.dims))
   except Exception:
@@ -4561,5 +4653,5 @@ def compile_ir3_gemm(src: str, fp16_params: frozenset[int] = frozenset()) -> byt
   if isinstance(wave, _RowConst):
     flags = 1 << spec.tex_b | (slot_a + 1) << 16
   elif wave is not None:
-    flags = wave.wide_a << spec.tex_a | (slot_b + 1) << 16
+    flags = wave.wide_a << spec.tex_a | wide_out * WIDE_OUT | (slot_b + 1) << 16
   return bytes(v) + bytes(mesa.struct_ir3_const_state()) + code + struct.pack("<I", flags) + A6XX_T128_MERG_MAGIC

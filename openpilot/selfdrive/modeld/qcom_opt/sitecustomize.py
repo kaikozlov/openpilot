@@ -17,7 +17,7 @@ if os.environ.get("OPENPILOT_QCOM_OPT") == "1":
   from tinygrad.tensor import Tensor
   from tinygrad.uop.ops import AxisType, GroupOp, Ops, PatternMatcher, UOp, UPat
 
-  from a6xx_gemm import A6XX_T128_MERG_MAGIC, compile_ir3_gemm, row_wave_tile, try_compile_a6xx_gemm
+  from a6xx_gemm import A6XX_T128_MERG_MAGIC, WIDE_OUT, compile_ir3_gemm, row_wave_tile, try_compile_a6xx_gemm
 
   _orig_heur = heur.hand_coded_optimizations
 
@@ -1162,7 +1162,7 @@ if os.environ.get("OPENPILOT_QCOM_OPT") == "1":
     def tex0(*a: Any, **kw: Any) -> Any:
       nonlocal n_tex, wide
       # written images have the same descriptor without a swizzle, and aren't counted
-      wide = bool(a) and bool(mask >> n_tex & 1)
+      wide = bool(mask >> n_tex & 1 if a else mask & WIDE_OUT)
       n_tex += bool(a)
       return _orig_tex0(*a, **(kw | {"fmt": ops_qcom.mesa.FMT6_32_32_32_32_UINT} if wide else kw))
 
