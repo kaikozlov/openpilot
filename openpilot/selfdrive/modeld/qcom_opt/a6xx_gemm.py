@@ -2809,9 +2809,10 @@ def _plan_row_const(spec: _GemmSpec, a_width: int, b_width: int) -> _RowConst | 
   if (kx[1], kx[3], ky[1], ky[3]) != (kx[0] + 1, kx[2] + 1, ky[0], ky[2]) or any(x % 2 for x in (b_width, spec.b_dk_x, kx[2], bx[0], *bx[1].values())):
     return None
   col = (kx[2] - kx[0]) // 2 + (ky[2] - ky[0] << 16)
-  # Two waves take turns on a core, so that one adds up while the other waits for its texels. With a single wave on each of the four
-  # cores, the texels have to be asked for earlier.
-  steps = 16 if math.prod(d for n, d in spec.dims.items() if n.startswith("gidx")) <= 4 else 8
+  # Two waves take turns on a core, so that one adds up while the other waits for its texels. With fewer waves, the texels have to be asked for
+  # earlier. The copies of the loop that are in use still have to fit in the instruction cache.
+  waves = math.prod(d for n, d in spec.dims.items() if n.startswith("gidx"))
+  steps = next((s for n, s in ((4, 24), (6, 16), (8, 12)) if waves <= n), 8)
   return _RowConst(off // 2, {d: c // 2 for d, c in step.items() if c}, col, spec.b_dk_x // 2 + (spec.b_dk_y << 16) - col, steps)
 
 
@@ -2867,7 +2868,12 @@ def _row_loop(asm: _A6xxAsm, spec: _GemmSpec, w: _RowConst, acc_h: int) -> None:
         asm.emit(*queue.pop(0))
     assert not queue and not at
 
-  ends, skip = [], None
+  ends, tails, skip = [], [], None
+
+  def leave(to: list[int]) -> None:
+    to.append(len(asm.code))
+    asm.emit(0)
+
   asm.emit(nop(0, sy=True, ss=True))
   for ops in _row_b_reads(spec, w, 0):
     asm.emit(*ops, nop(5))
@@ -2892,12 +2898,14 @@ def _row_loop(asm: _A6xxAsm, spec: _GemmSpec, w: _RowConst, acc_h: int) -> None:
     at[steps - 1] += [[cmps_eq_imm(left, 0), add_s_imm(left, left, -1)]]
     weave([m for k in range(steps) for m in mads(slot, k)], at)
     asm.emit(br_not_p0(start - len(asm.code)))
-    if rest:
-      asm.emit(nop(0, sy=True, ss=True))
-      weave([m for k in range(rest) for m in mads(slot, k)], {0: _row_b_reads(spec, w, 1)} if rest > half else {})
-    if slot or rest:  # what comes after a branch may still be moved by the epilogue's pack
-      ends.append(len(asm.code))
-      asm.emit(0)
+    if slot or rest:
+      leave(tails if rest else ends)
+  # the steps that are left come after all the loops, so that these stay close together
+  for slot, i in zip(reversed(range(_ROW_SLOTS)), tails, strict=False):
+    asm.code[i] = jump(len(asm.code) - i)
+    asm.emit(nop(0, sy=True, ss=True))
+    weave([m for k in range(rest) for m in mads(slot, k)], {0: _row_b_reads(spec, w, 1)} if rest > half else {})
+    leave(ends)  # what comes after a branch may still be moved by the epilogue's pack
   for i in ends:
     asm.code[i] = jump(len(asm.code) - i)
   # where the other loops leave the counter
