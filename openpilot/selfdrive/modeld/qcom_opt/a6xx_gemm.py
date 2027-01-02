@@ -13,10 +13,12 @@ Falls back cleanly (returns None) whenever a kernel does not strictly match all 
 from __future__ import annotations
 
 import ast
+import contextlib
 import itertools
 import math
 import re
 import struct
+from collections.abc import Callable
 from dataclasses import dataclass
 from typing import Any, cast
 
@@ -1748,6 +1750,13 @@ def _collect_vnode_reads(root: _VNode) -> tuple[set[str], list[tuple[tuple[str, 
   return normal, gathers
 
 
+def _of_lanes(insn: int, lanes: int) -> int:
+  """A (rpt3) instruction for fewer lanes"""
+  insn ^= (4 - lanes) << 40
+  # without a (rpt), the bits for (r) are a (nop)
+  return insn & ~{1: 1 << 43, 2: 1 << 43 | 1 << 51, 3: 1 << 43 | 1 << 29 | 1 << 15}[insn >> 61] if lanes == 1 else insn
+
+
 def _emit_vec4_dag(
   asm: _A6xxAsm,
   root: _VNode,
@@ -1756,13 +1765,17 @@ def _emit_vec4_dag(
   rd_vregs: dict[Any, int],
   free_vregs: list[int],
   preserve_vregs: set[int],
+  lanes: int = 4,
+  first: Callable[[int], int] = lambda v: R(v, 0),
+  consts: tuple[int, int] = (R(0, 2), R(1, 3)),
 ) -> bool:
-  """Compile a symmetric vec4 DAG into `R(out_r, 0)` using `(rpt3)` vector ALU + fused FMA + pipelined scalar consts.
+  """Compile a symmetric vec4 DAG into `first(out_r)` using `(rpt3)` vector ALU + fused FMA + pipelined scalar consts.
 
   Uses scalar scratch regs `R(0, 2)` and `R(1, 3)` (alternating S0/S1 with 1-step lookahead -> zero nop(3) stalls!).
   Returns True on success, False if register pressure exceeds available vec4 regs (caller falls back cleanly).
+  With `lanes` 1 or 2, the "vec4 regs" are numbers that `first` knows the first register of.
   """
-  S0, S1 = R(0, 2), R(1, 3)
+  S0, S1 = consts
 
   def _children(n: _VNode) -> list[_VNode]:
     if n.op in ("const", "acc", "rd", "rd_gather"):
@@ -1895,11 +1908,11 @@ def _emit_vec4_dag(
   s_val: dict[int, float | None] = {S0: None, S1: None}
   s_wcyc: dict[int, int] = {S0: -100, S1: -100}
 
-  def _emit_alu(insn: int, dst_v: int, cat: str, dur: int = 4) -> None:
+  def _emit_alu(insn: int, dst_v: int, cat: str) -> None:
     v_wcyc[dst_v] = cyc[0]
     v_wcat[dst_v] = cat
-    buf.emit(insn)
-    cyc[0] += dur
+    buf.emit(_of_lanes(insn, lanes))
+    cyc[0] += lanes
 
   def _pad_to(min_cyc: int) -> None:
     need = min_cyc - cyc[0]
@@ -2007,7 +2020,7 @@ def _emit_vec4_dag(
   def _const_to_vec(dst_v: int, val: float) -> None:
     sr = _load_const(val)
     _ensure_ready("cat1", [], [sr])
-    _emit_alu(mov_f32_vec4(R(dst_v, 0), sr, broadcast=True), dst_v, "cat1")
+    _emit_alu(mov_f32_vec4(first(dst_v), sr, broadcast=True), dst_v, "cat1")
 
   step = 0
   while step < len(order):
@@ -2018,7 +2031,7 @@ def _emit_vec4_dag(
         src_v = val_reg[n.uid]
         if src_v != out_r:
           _ensure_ready("cat1", [src_v], [])
-          _emit_alu(mov_f32_vec4(R(out_r, 0), R(src_v, 0), broadcast=False), out_r, "cat1")
+          _emit_alu(mov_f32_vec4(first(out_r), first(src_v), broadcast=False), out_r, "cat1")
       step += 1
       continue
 
@@ -2041,13 +2054,13 @@ def _emit_vec4_dag(
           return sr, False
         vr = val_reg[x.uid]
         _svs.append(vr)
-        return R(vr, 0), True
+        return first(vr), True
       a_r, a_v = _op_arg(ma)
       b_r, b_v = _op_arg(mb)
       c_r, c_v = _op_arg(mc)
       _preload_next(step, busy_s)
       _ensure_ready("cat3", src_vs, used_s)
-      _emit_alu(mad_f32_vec4(R(dst_v, 0), a_r, b_r, c_r, s0_vec=a_v, s1_vec=b_v, s2_vec=c_v), dst_v, "cat3")
+      _emit_alu(mad_f32_vec4(first(dst_v), a_r, b_r, c_r, s0_vec=a_v, s1_vec=b_v, s2_vec=c_v), dst_v, "cat3")
       val_reg[n.uid] = dst_v
       in_use[dst_v] = n.uid
 
@@ -2060,7 +2073,7 @@ def _emit_vec4_dag(
       sr = _load_const(-1.0)
       _preload_next(step, {sr})
       _ensure_ready("cat2", [src_v], [sr])
-      _emit_alu(mul_f32_vec4(R(dst_v, 0), R(src_v, 0), sr, s1_vec=False), dst_v, "cat2")
+      _emit_alu(mul_f32_vec4(first(dst_v), first(src_v), sr, s1_vec=False), dst_v, "cat2")
       val_reg[n.uid] = dst_v
       in_use[dst_v] = n.uid
 
@@ -2085,12 +2098,12 @@ def _emit_vec4_dag(
             _ensure_ready("cat4", [src0_v, src1_v], [])
             fn0 = exp2_f32 if n.op == "exp2" else rcp_f32
             fn1 = exp2_f32 if n1.op == "exp2" else rcp_f32
-            for lane in range(4):
-              buf.emit(fn0(R(dst0_v, lane), R(src0_v, lane)))
-            for lane in range(4):
-              buf.emit(fn1(R(dst1_v, lane), R(src1_v, lane)))
+            for lane in range(lanes):
+              buf.emit(fn0(first(dst0_v) + lane, first(src0_v) + lane))
+            for lane in range(lanes):
+              buf.emit(fn1(first(dst1_v) + lane, first(src1_v) + lane))
             buf.emit(nop(0, ss=True))
-            cyc[0] += 9
+            cyc[0] += 2 * lanes + 1
             v_wcat[dst0_v] = "sfu"
             v_wcat[dst1_v] = "sfu"
             val_reg[n1.uid] = dst1_v
@@ -2103,10 +2116,10 @@ def _emit_vec4_dag(
       _preload_next(step, set())
       _ensure_ready("cat4", [src0_v], [])
       fn0 = exp2_f32 if n.op == "exp2" else rcp_f32
-      for lane in range(4):
-        buf.emit(fn0(R(dst0_v, lane), R(src0_v, lane)))
+      for lane in range(lanes):
+        buf.emit(fn0(first(dst0_v) + lane, first(src0_v) + lane))
       buf.emit(nop(0, ss=True))
-      cyc[0] += 5
+      cyc[0] += lanes + 1
       v_wcat[dst0_v] = "sfu"
       val_reg[n.uid] = dst0_v
       in_use[dst0_v] = n.uid
@@ -2125,33 +2138,33 @@ def _emit_vec4_dag(
           _preload_next(step, {sr})
           _ensure_ready("cat2", [src_v], [sr])
           op_fn = add_f32_vec4 if op_s == "add" else mul_f32_vec4
-          _emit_alu(op_fn(R(dst_v, 0), R(src_v, 0), sr, s1_vec=False), dst_v, "cat2")
+          _emit_alu(op_fn(first(dst_v), first(src_v), sr, s1_vec=False), dst_v, "cat2")
         else:
           lv_v, rv_v = val_reg[lv.uid], val_reg[rv.uid]
           _preload_next(step, set())
           _ensure_ready("cat2", [lv_v, rv_v], [])
           op_fn = add_f32_vec4 if op_s == "add" else mul_f32_vec4
-          _emit_alu(op_fn(R(dst_v, 0), R(lv_v, 0), R(rv_v, 0), s1_vec=True), dst_v, "cat2")
+          _emit_alu(op_fn(first(dst_v), first(lv_v), first(rv_v), s1_vec=True), dst_v, "cat2")
       elif op_s == "sub":
         if rv.op == "const":
           src_v = val_reg[lv.uid]
           sr = _load_const(-rv.args[0])
           _preload_next(step, {sr})
           _ensure_ready("cat2", [src_v], [sr])
-          _emit_alu(add_f32_vec4(R(dst_v, 0), R(src_v, 0), sr, s1_vec=False), dst_v, "cat2")
+          _emit_alu(add_f32_vec4(first(dst_v), first(src_v), sr, s1_vec=False), dst_v, "cat2")
         elif lv.op == "const":
           src_v = val_reg[rv.uid]
           sr0 = _load_const(-1.0)
           sr1 = _load_const(lv.args[0], avoid=sr0)
           _ensure_ready("cat3", [src_v], [sr0, sr1])
-          _emit_alu(mad_f32_vec4(R(dst_v, 0), sr0, R(src_v, 0), sr1, s0_vec=False, s1_vec=True, s2_vec=False), dst_v, "cat3")
+          _emit_alu(mad_f32_vec4(first(dst_v), sr0, first(src_v), sr1, s0_vec=False, s1_vec=True, s2_vec=False), dst_v, "cat3")
         else:
           lv_v, rv_v = val_reg[lv.uid], val_reg[rv.uid]
           sr = _load_const(-1.0)
           _preload_next(step, {sr})
           _ensure_ready("cat3", [lv_v, rv_v], [sr])
           _emit_alu(
-            mad_f32_vec4(R(dst_v, 0), sr, R(rv_v, 0), R(lv_v, 0), s0_vec=False, s1_vec=True, s2_vec=True), dst_v, "cat3"
+            mad_f32_vec4(first(dst_v), sr, first(rv_v), first(lv_v), s0_vec=False, s1_vec=True, s2_vec=True), dst_v, "cat3"
           )
       elif op_s == "div":
         if rv.op == "const":
@@ -2159,25 +2172,25 @@ def _emit_vec4_dag(
           sr = _load_const(1.0 / rv.args[0])
           _preload_next(step, {sr})
           _ensure_ready("cat2", [src_v], [sr])
-          _emit_alu(mul_f32_vec4(R(dst_v, 0), R(src_v, 0), sr, s1_vec=False), dst_v, "cat2")
+          _emit_alu(mul_f32_vec4(first(dst_v), first(src_v), sr, s1_vec=False), dst_v, "cat2")
         else:
           lv_v = val_reg[lv.uid] if lv.op != "const" else -1
           rv_v = val_reg[rv.uid]
           if dst_v == lv_v:
             return False
           _ensure_ready("cat4", [rv_v], [])
-          for lane in range(4):
-            buf.emit(rcp_f32(R(dst_v, lane), R(rv_v, lane)))
+          for lane in range(lanes):
+            buf.emit(rcp_f32(first(dst_v) + lane, first(rv_v) + lane))
           buf.emit(nop(0, ss=True))
-          cyc[0] += 5
+          cyc[0] += lanes + 1
           v_wcat[dst_v] = "sfu"
           if lv.op == "const":
             sr = _load_const(lv.args[0])
             _ensure_ready("cat2", [dst_v], [sr])
-            _emit_alu(mul_f32_vec4(R(dst_v, 0), R(dst_v, 0), sr, s1_vec=False), dst_v, "cat2")
+            _emit_alu(mul_f32_vec4(first(dst_v), first(dst_v), sr, s1_vec=False), dst_v, "cat2")
           else:
             _ensure_ready("cat2", [lv_v, dst_v], [])
-            _emit_alu(mul_f32_vec4(R(dst_v, 0), R(lv_v, 0), R(dst_v, 0), s1_vec=True), dst_v, "cat2")
+            _emit_alu(mul_f32_vec4(first(dst_v), first(lv_v), first(dst_v), s1_vec=True), dst_v, "cat2")
       val_reg[n.uid] = dst_v
       in_use[dst_v] = n.uid
 
@@ -2197,33 +2210,33 @@ def _emit_vec4_dag(
         if tv.op == "const":
           _load_const(tv.args[0], avoid=sr_c)
         _ensure_ready("cat2", [val_reg[cl.uid]], [sr_c])
-        _emit_alu(cmp_fn(R(dst_v, 0), R(val_reg[cl.uid], 0), sr_c, s1_vec=False), dst_v, "cat2")
+        _emit_alu(cmp_fn(first(dst_v), first(val_reg[cl.uid]), sr_c, s1_vec=False), dst_v, "cat2")
       else:
         if tv.op == "const":
           _load_const(tv.args[0])
         _ensure_ready("cat2", [val_reg[cl.uid], val_reg[cr.uid]], [])
-        _emit_alu(cmp_fn(R(dst_v, 0), R(val_reg[cl.uid], 0), R(val_reg[cr.uid], 0), s1_vec=True), dst_v, "cat2")
+        _emit_alu(cmp_fn(first(dst_v), first(val_reg[cl.uid]), first(val_reg[cr.uid]), s1_vec=True), dst_v, "cat2")
       if tv.op == "const" and fv.op == "const":
         sr0 = _load_const(tv.args[0])
         sr1 = _load_const(fv.args[0], avoid=sr0)
         _ensure_ready("cat3", [dst_v], [sr0, sr1])
-        _emit_alu(sel_b32_vec4(R(dst_v, 0), sr0, R(dst_v, 0), sr1, s0_vec=False, s1_vec=True, s2_vec=False), dst_v, "cat3")
+        _emit_alu(sel_b32_vec4(first(dst_v), sr0, first(dst_v), sr1, s0_vec=False, s1_vec=True, s2_vec=False), dst_v, "cat3")
       elif tv.op == "const":
         sr0 = _load_const(tv.args[0])
         _preload_next(step, {sr0})
         _ensure_ready("cat3", [dst_v, val_reg[fv.uid]], [sr0])
-        _emit_alu(sel_b32_vec4(R(dst_v, 0), sr0, R(dst_v, 0), R(val_reg[fv.uid], 0), s0_vec=False, s1_vec=True, s2_vec=True), dst_v, "cat3")
+        _emit_alu(sel_b32_vec4(first(dst_v), sr0, first(dst_v), first(val_reg[fv.uid]), s0_vec=False, s1_vec=True, s2_vec=True), dst_v, "cat3")
       elif fv.op == "const":
         sr0 = _load_const(fv.args[0])
         _preload_next(step, {sr0})
         _ensure_ready("cat3", [dst_v, val_reg[tv.uid]], [sr0])
-        _emit_alu(sel_b32_vec4(R(dst_v, 0), R(val_reg[tv.uid], 0), R(dst_v, 0), sr0, s0_vec=True, s1_vec=True, s2_vec=False), dst_v, "cat3")
+        _emit_alu(sel_b32_vec4(first(dst_v), first(val_reg[tv.uid]), first(dst_v), sr0, s0_vec=True, s1_vec=True, s2_vec=False), dst_v, "cat3")
       else:
         _preload_next(step, set())
         _ensure_ready("cat3", [dst_v, val_reg[tv.uid], val_reg[fv.uid]], [])
         _emit_alu(
           sel_b32_vec4(
-            R(dst_v, 0), R(val_reg[tv.uid], 0), R(dst_v, 0), R(val_reg[fv.uid], 0), s0_vec=True, s1_vec=True, s2_vec=True
+            first(dst_v), first(val_reg[tv.uid]), first(dst_v), first(val_reg[fv.uid]), s0_vec=True, s1_vec=True, s2_vec=True
           ),
           dst_v,
           "cat3",
@@ -2236,7 +2249,7 @@ def _emit_vec4_dag(
 
   if val_reg.get(root.uid) != out_r and root.op != "const":
     _ensure_ready("cat1", [val_reg[root.uid]], [])
-    _emit_alu(mov_f32_vec4(R(out_r, 0), R(val_reg[root.uid], 0), broadcast=False), out_r, "cat1")
+    _emit_alu(mov_f32_vec4(first(out_r), first(val_reg[root.uid]), broadcast=False), out_r, "cat1")
   elif root.op == "const":
     _const_to_vec(out_r, root.args[0])
   asm.code.extend(buf.code)
@@ -2741,6 +2754,10 @@ _ROW_SLOTS = 8  # waves that can have constants of their own
 _ROW_GROUP = 8  # vec4s of constants for 4 steps of k: 16 rows, whether 12 or all are used
 _ROW_B = R(10, 0)  # the first register of B's texels
 
+# Six waves with 16 registers run at once on a shader processor, or eight with 12: a third less of B's texels, and nothing free but them when
+# the loop is done. With that many waves, one can wait for its constants and its texels without anything standing still.
+_ROW_STEPS_12_REGS = 4
+
 
 def row_wave_tile(batches: int, height: int, width: int, k: int, cols: int) -> tuple[int, int] | None:
   """Rows per thread and threads per wave for a multiply that suits this, or None. The rows are an image's pixels."""
@@ -2779,16 +2796,16 @@ class _RowConst:
 
   @property
   def regs(self) -> int:
-    """The first register after B's texels. In it are the coordinates of each half's first read, `col_step` and `k4_step`, and in the
+    """The first register after B's texels, or r0.x with 12 registers. In it are the coordinates of each half's first read, `col_step` and `k4_step`, and in the
     next one the last group's offset in A, the wave's slot and the turns that are left."""
-    return _ROW_B + self.steps * 2
+    return R(0, 0) if self.steps == _ROW_STEPS_12_REGS else _ROW_B + self.steps * 2
 
   @property
   def fregs(self) -> int:
-    return self.regs // 4 + 2
+    return 12 if self.steps == _ROW_STEPS_12_REGS else self.regs // 4 + 2
 
 
-def _plan_row_const(spec: _GemmSpec, a_width: int, b_width: int) -> _RowConst | None:
+def _plan_row_const(spec: _GemmSpec, a_width: int, b_width: int, all_at_once: bool = False) -> _RowConst | None:
   if spec.u_m not in _ROW_TILES or spec.u_n != 4 or len(spec.loops) != 1 or spec.tex_a == spec.tex_b:
     return None
   if any(rd.tex_idx == spec.tex_b for rd in spec.ep_reads.values()) or spec.k_iters < 8:
@@ -2813,6 +2830,10 @@ def _plan_row_const(spec: _GemmSpec, a_width: int, b_width: int) -> _RowConst | 
   # earlier. The copies of the loop that are in use still have to fit in the instruction cache.
   waves = math.prod(d for n, d in spec.dims.items() if n.startswith("gidx"))
   steps = next((s for n, s in ((4, 24), (6, 16), (8, 12)) if waves <= n), 8)
+  if all_at_once:
+    if not 12 < waves <= 16:
+      return None
+    steps = _ROW_STEPS_12_REGS
   return _RowConst(off // 2, {d: c // 2 for d, c in step.items() if c}, col, spec.b_dk_x // 2 + (spec.b_dk_y << 16) - col, steps)
 
 
@@ -2836,6 +2857,8 @@ def _row_a_read(w: _RowConst, slot: int, group: int) -> list[list[int]]:
 def _row_prologue(asm: _A6xxAsm, spec: _GemmSpec, w: _RowConst, id_regs: dict[str, int], t: list[int]) -> None:
   """The coordinate of B's first read, x in the low half, the offset in A less one group, and the wave's slot"""
   x, at, off, slot, left = t[0], w.regs, w.regs + 4, w.regs + 5, w.regs + 6
+  if w.steps == _ROW_STEPS_12_REGS:
+    asm.emit(nop(5), mov_f32(R(1, 3), R(0, 2)), nop(5))
   asm.eval_int(spec.b_base_x[0], at, id_regs, t)
   asm.eval_int(spec.b_base_y[0], x, id_regs, t[1:])
   asm.emit(nop(5), shr_b_imm(at, at, 1), shl_b_imm(x, x, 16), nop(5), or_b_reg(at, at, x))
@@ -2856,7 +2879,7 @@ def _row_loop(asm: _A6xxAsm, spec: _GemmSpec, w: _RowConst, acc_h: int) -> None:
   def mads(slot: int, k: int) -> list[int]:
     base = 8 * _ROW_GROUP * (slot * groups + k // 4) + k % 4
     ms = [mad_f16_const_rpt3(acc_h + 4 * r, base + 4 * r, 2 * _ROW_B + 4 * k, acc_h + 4 * r) for r in range(spec.u_m)]
-    return [ms[0] | ((1 << 60) if k in (0, half) else 0), *ms[1:]]
+    return [ms[0] | (_SY if k in (0, half) else 0) | (_SS if k % 4 == 0 else 0), *ms[1:]]
 
   def weave(ms: list[int], at: dict[int, list[list[int]]]) -> None:
     """`ms`, with what `at` has for after the mads of step k put in between. Two mads from one to the next are enough for any result."""
@@ -2885,18 +2908,25 @@ def _row_loop(asm: _A6xxAsm, spec: _GemmSpec, w: _RowConst, acc_h: int) -> None:
       skip = len(asm.code)
       asm.emit(0)
     # what the first turn needs
-    for group in range(groups - 1):
+    for group in range(max(groups - 1, 1)):
       for ops in _row_a_read(w, slot, group):
         asm.emit(*ops, nop(5))
     start = len(asm.code)
     # as soon as 4 steps are added up their constants are replaced, and so are a half's texels
     at: dict[int, list[list[int]]] = {k: [] for k in range(steps)}
-    at[0] += [*_row_b_reads(spec, w, 1), *_row_a_read(w, slot, groups - 1)]
+    at[0] += _row_b_reads(spec, w, 1)
+    if groups > 1:
+      at[0] += _row_a_read(w, slot, groups - 1)
     for group in range(groups - 1):
       at[4 * group + 4] += _row_a_read(w, slot, group)
     at[half] += _row_b_reads(spec, w, 0)
     at[steps - 1] += [[cmps_eq_imm(left, 0), add_s_imm(left, left, -1)]]
+    last: list[list[int]] = [[]]
+    if groups == 1:
+      step, *last = _row_a_read(w, slot, 0)
+      at[steps - 1] += [step]
     weave([m for k in range(steps) for m in mads(slot, k)], at)
+    asm.emit(*last[0])
     asm.emit(br_not_p0(start - len(asm.code)))
     if slot or rest:
       leave(tails if rest else ends)
@@ -2909,7 +2939,63 @@ def _row_loop(asm: _A6xxAsm, spec: _GemmSpec, w: _RowConst, acc_h: int) -> None:
   for i in ends:
     asm.code[i] = jump(len(asm.code) - i)
   # where the other loops leave the counter
+  if steps == _ROW_STEPS_12_REGS:
+    asm.emit(nop(0, sy=True, ss=True), mov_f32(R(0, 2), R(1, 3)), nop(5))
   asm.emit(nop(0, sy=True, ss=True), add_s_imm(R(0, 2), R(0, 2), -(4 * spec.k_iters // steps)), nop(5))
+
+
+def _row_epilogue_12_regs(asm: _A6xxAsm, spec: _GemmSpec, acc_h: int, ids: dict[str, int], half_tex: frozenset[int]) -> None:
+  """One or two columns of a row at a time. The results go where the sums were, as the half floats that are written."""
+  writes = [(wr, _match_vec4_write(wr.lane_asts, spec.ep_float_defs, spec.buf_map)) for wr in spec.writes]
+  reads: set[str] = set()
+  for wr, _ in writes:
+    for lane in wr.lane_asts:
+      _collect_refs(lane, spec.ep_float_defs, set(), reads)
+  if len(reads) != 1 or any(m is None for _, m in writes):
+    raise ValueError("Only for a bias that all rows share")
+  writes.sort(key=lambda w: w[1][1] if w[1] is not None else (0, 0))
+  rd = spec.ep_reads[next(iter(reads))]
+  if rd.tex_idx not in half_tex:
+    raise ValueError("The bias has to fit in two registers")
+  bias_h, at, tmp = R(20, 0), R(10, 2), [R(0, 2), R(1, 3), *(R(11, c) for c in range(4))]
+  asm.eval_int(rd.x_ast, R(10, 0), ids, tmp)
+  asm.eval_int(rd.y_ast, R(10, 1), ids, tmp)
+  asm.emit(nop(5), isam_f16(bias_h, R(10, 0), rd.tex_idx))
+  asm.eval_int(writes[0][0].x_ast, at, ids, tmp)
+  asm.eval_int(writes[0][0].y_ast, at + 1, ids, tmp)
+  asm.emit(nop(5), nop(0, sy=True))
+  # From here on the ids aren't needed. Each row that is done leaves another pair, and every second one another place for a row's results. The
+  # ones that weren't used for longest come first, so that the scheduler can work on several columns at once.
+  pairs, quads = [R(0, 0), R(0, 3), R(1, 1)], [R(11, 0)]
+  consts = (R(0, 2), R(1, 3))
+  for i, (wr, m) in enumerate(writes):
+    assert m is not None
+    if i:
+      dx, dy = (_const_diff(a, b, spec.dims) for a, b in ((wr.x_ast, writes[i - 1][0].x_ast), (wr.y_ast, writes[i - 1][0].y_ast)))
+      if dx is None or dy is None or not -512 <= dx <= 511 or not -512 <= dy <= 511:
+        raise ValueError("The rows aren't a short way apart")
+      asm.add_imm(at, at, dx)
+      asm.add_imm(at + 1, at + 1, dy)
+    root, (rr, hn) = m
+    assert (rr, hn) == (i, 0)
+    acc, out = acc_h + 4 * i, quads.pop(0)
+    lanes = 2 if len(pairs) >= 5 else 1
+    for c in range(0, 4, lanes):
+      if lanes == 2:
+        regs, pairs = pairs[:5], pairs[5:] + pairs[:5]
+      else:
+        regs = [p + q for p in pairs for q in range(2)][:5]
+      asm.emit(cov_f16f32(regs[0], acc + c, rpt=lanes - 1), cov_f16f32(regs[1], bias_h + c, rpt=lanes - 1), nop(3))
+      at_v = [*regs[:2], out + c, *regs[2:]]
+      if not _emit_vec4_dag(asm, root, 2, 0, dict.fromkeys(reads, 1), [2, 3, 4, 5], set(), lanes, at_v.__getitem__, consts):
+        raise ValueError("Too many values at once")
+    asm.emit(nop(5, ss=True), stib_f32_4(out, at), nop(0, ss=True))
+    quads.append(out)
+    if i % 2 and len(pairs) >= 6:
+      quads.append(acc // 2 - 2)
+      pairs.remove(acc // 2 - 2)
+    else:
+      pairs.append(acc // 2)
 
 
 def _assemble_gemm(
@@ -3937,6 +4023,10 @@ def _assemble_gemm(
     asm.emit(shr_b_imm(dst, R(0, 2), sh), nop(4), and_b_imm(dst, dst, mask))
   asm.emit(nop(4))
 
+  if isinstance(wave, _RowConst) and wave.steps == _ROW_STEPS_12_REGS:
+    _row_epilogue_12_regs(asm, spec, R(acc_lo_hr, 0), ep_id_regs, half_tex)
+    return _finish(asm), fregs, hregs, 0
+
   # Free full regs in epilogue: r(ep_base_r) .. r(ep_base_r + 5) = 6 full vec4 regs = 24 scalars!
   # Layout per write_imagef:
   #   r(B+0) = stib output float4 (4 scalars)
@@ -4479,6 +4569,10 @@ def _assemble_gemm(
     asm.emit(nop(5))
     asm.emit(*(stib_u32_4(R(acc_lo_hr // 2 + i, 0), at[i]) for i in range(4)))
 
+  return _finish(asm, br_skip_ep_idx), fregs, hregs, shmem_bytes
+
+
+def _finish(asm: _A6xxAsm, br_skip_ep_idx: int | None = None) -> list[int]:
   # everything after the last branch or barrier, once what the loop left running is done
   first = 1 + max(i for i, x in enumerate(asm.code) if x >> 61 == 7 or (x >> 61 == 0 and x >> 52 & 0xFF))
   asm.code.insert(first, nop(5))
@@ -4488,7 +4582,7 @@ def _assemble_gemm(
     asm.code[br_skip_ep_idx] = br_not_p0(len(asm.code) - br_skip_ep_idx)
     asm.emit(nop_jp())
   asm.emit(end_op())
-  return asm.code, fregs, hregs, shmem_bytes
+  return asm.code
 
 
 # ---------------------------------------------------------------------------
@@ -4633,7 +4727,12 @@ def compile_ir3_gemm(src: str, fp16_params: frozenset[int] = frozenset()) -> byt
   wide_b = spec.tex_a != spec.tex_b and slot_b in fp16_params and _can_widen_b(spec, width_b)
   try:
     if wave is not None:
-      insns, fregs, hregs, shmem_bytes = _assemble_gemm(spec, cl_abi=False, wave=wave, half_tex=half_tex, wide_out=wide_out)
+      insns, fregs, hregs, shmem_bytes = [], 0, 0, 0
+      if isinstance(wave, _RowConst) and (at_once := _plan_row_const(spec, width_a, width_b, all_at_once=True)) is not None:
+        with contextlib.suppress(ValueError):  # the results may need more registers
+          insns, fregs, hregs, shmem_bytes = _assemble_gemm(spec, cl_abi=False, wave=at_once, half_tex=half_tex)
+      if not insns:
+        insns, fregs, hregs, shmem_bytes = _assemble_gemm(spec, cl_abi=False, wave=wave, half_tex=half_tex, wide_out=wide_out)
     else:
       insns, fregs, hregs, shmem_bytes = _assemble_gemm(spec, cl_abi=False, wide_b=wide_b, order=_interleaved_order(spec.dims))
   except Exception:
