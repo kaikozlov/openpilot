@@ -1101,6 +1101,10 @@ class _A6xxAsm:
   def emit(self, *insns: int) -> None:
     self.code.extend(insns)
 
+  def pack(self, first: int = 0) -> None:
+    """Schedules the code from `first` on, which needs nothing that still runs. Afterwards all results but (ss) and (sy) ones are there."""
+    self.code[first:] = [nop(0, sy=True, ss=True), *_schedule(self.code[first:]), nop(5)]
+
   def add_imm(self, dst: int, src: int, imm: int, tmp: int | None = None, ss: bool = False) -> None:
     if imm == 0:
       if dst != src or ss:
@@ -1348,6 +1352,166 @@ def _collect_refs(node: ast.expr, fdefs: dict[str, ast.expr], bufs: set[int], re
     for ch in ast.iter_child_nodes(node):
       if isinstance(ch, ast.expr):
         _collect_refs(ch, fdefs, bufs, reads)
+
+
+# ---------------------------------------------------------------------------
+# List scheduler for straight-line code, which fills delay slots and places the (ss) and (sy) flags
+# ---------------------------------------------------------------------------
+
+_SY, _SS = 1 << 60, 1 << 44
+
+
+def _regs_of(x: int) -> tuple[list[tuple[int, ...]], list[list[tuple[int, ...]]], bool, int] | None:
+  """`(writes, reads, the written registers are full, cycles)` of an instruction, in half registers.
+
+  Writes are listed per cycle, and reads per operand and cycle. None for one that must stay where it is.
+  """
+  cat, hi = x >> 61, x >> 32
+  dst = hi & 0xFF
+  if dst >= 0xF0 and cat != 6:
+    return None
+
+  def regs(r: int, full: bool, n: int = 1) -> tuple[int, ...]:
+    return tuple(range(2 * r, 2 * (r + n)) if full else range(r, r + n))
+
+  def operand(r: int, full: bool, step: bool, rpt: int) -> list[tuple[int, ...]]:
+    return [regs(r + step * i, full) for i in range(rpt + 1)]
+
+  rpt = hi >> 8 & 3
+  if cat == 1:
+    if hi & 0xA00000:
+      return None
+    dst_full, src_full = (t & 1 == 1 and t < 6 for t in (hi >> 14 & 7, hi >> 18 & 7))
+    reads = [] if hi >> 22 & 1 else [operand(x & 0xFF, src_full, bool(hi >> 11 & 1), rpt)]
+    return [regs(dst + i, dst_full) for i in range(rpt + 1)], reads, dst_full, rpt + 1
+  if cat == 2:
+    full, reads = bool(hi >> 20 & 1), []
+    if hi >> 21 & 0x3F not in (0x00, 0x03, 0x05, 0x11, 0x15, 0x1C, 0x1D, 0x30, 0x36, 0x37):
+      return None
+    for src, step in ((x & 0xFFFF, hi >> 11 & 1), (x >> 16 & 0xFFFF, hi >> 19 & 1)):
+      reads.append([] if src & 0x3000 else operand(src & 0xFF, full, bool(step), rpt))
+    return [regs(dst + i, full) for i in range(rpt + 1)], reads, full, rpt + 1
+  if cat == 3:
+    full, reads = bool(hi >> 23 & 1), []
+    for src, step in ((x & 0x1FFF, hi >> 11 & 1), (hi >> 15 & 0xFF, x >> 15 & 1), (x >> 16 & 0x1FFF, x >> 29 & 1)):
+      if src & 0x0C00:
+        return None
+      reads.append([] if src & 0x1000 else operand(src & 0xFF, full, bool(step), rpt))
+    return [regs(dst + i, full) for i in range(rpt + 1)], reads, full, rpt + 1
+  if cat == 4:
+    return [regs(dst, True)], [[regs(x & 0xFF, True)]], True, 1
+  if cat == 5 and hi & 0xFFFF0F00 == 0xA0000F00 and x & 1:  # isam
+    full = bool(hi >> 12 & 1)
+    return [regs(dst, full, 4)], [[regs(x >> 1 & 0xFF, True, 2)]], full, 1
+  if hi & 0xFFFFFF00 == 0xC0460000:  # ldl.u32
+    return [regs(dst, True, x >> 24 & 7)], [[regs(x >> 14 & 0xFF, True)]], True, 1
+  if hi & 0xFFFFFF00 == 0xC0220000:  # stib, which only reads
+    return [], [[regs(dst, True, 4)], [regs(x >> 24 & 0xFF, True, 2)]], True, 1
+  return None
+
+
+def _schedule(code: list[int]) -> list[int]:
+  """`code` without branches, in an order that waits less. Every instruction still works on the same values."""
+  ops = [x & ~(_SS if x >> 61 != 5 else 0) & ~_SY for x in code if not (x >> 61 == 0 and x >> 52 & 0xFF == 0)]
+  info = [i for x in ops if (i := _regs_of(x)) is not None]
+  if len(info) < len(ops):
+    return code
+  cats = [x >> 61 for x in ops]
+  n = len(ops)
+  # (op that comes first, least cycles between the two starts, wait for (ss) or (sy) as well)
+  preds: list[dict[int, tuple[int, int]]] = [{} for _ in range(n)]
+  succs: list[list[int]] = [[] for _ in range(n)]
+  last_write: dict[int, tuple[int, int]] = {}
+  last_reads: dict[int, list[int]] = {}
+
+  def edge(a: int, b: int, hard: int, sync: int) -> None:
+    if a != b:
+      old = preds[b].get(a, (-99, 0))
+      preds[b][a] = (max(old[0], hard), old[1] | sync)
+      if b not in succs[a]:
+        succs[a].append(b)
+
+  for i in range(n):
+    writes, reads = info[i][:2]
+    for k, operand in enumerate(reads):
+      for t, units in enumerate(operand):
+        for u in units:
+          if u in last_write:
+            a, ta = last_write[u]
+            if cats[a] >= 4:
+              edge(a, i, 1, _SY if cats[a] == 5 else _SS)
+            else:
+              # Mesa's ir3_delayslots
+              wait = 6 if cats[i] >= 4 else 1 if cats[i] == 3 and k == 2 and ops[i] >> 55 & 0xF < 8 else 3
+              half = cats[i] not in (4, 5, 6) and len(units) == 1
+              edge(a, i, ta + wait + (3 if half == info[a][2] else 0) + 1 - t, 0)
+    for t, units in enumerate(writes):
+      for u in units:
+        if u in last_write:
+          a, ta = last_write[u]
+          edge(a, i, max(1, ta + 1 - t), 0 if cats[a] < 4 else _SY if cats[a] == 5 else _SS)
+        for a in last_reads.get(u, []):
+          edge(a, i, 1, _SS if cats[a] >= 4 else 0)
+    for operand in reads:
+      for units in operand:
+        for u in units:
+          last_reads.setdefault(u, []).append(i)
+    for t, units in enumerate(writes):
+      for u in units:
+        last_write[u] = (i, t)
+        last_reads[u] = []
+
+  # longest way to the end, with a guess for what (ss) and (sy) wait for
+  soft = {_SS: 12, _SY: 40, 0: 0, _SS | _SY: 40}
+  dur = [x[3] for x in info]
+  rank = [0] * n
+  for i in reversed(range(n)):
+    rank[i] = max([dur[i]] + [max(preds[j][i][0], soft[preds[j][i][1]]) + rank[j] for j in succs[i]])
+
+  out: list[int] = []
+  start: dict[int, int] = {}
+  left = [len(p) for p in preds]
+  ready = [i for i in range(n) if not left[i]]
+  unsynced: dict[int, set[int]] = {_SS: set(), _SY: set()}
+  now = 0
+  while ready:
+    # the one that can start first, and of those the one with the longest way to go
+    best = None
+    for j in ready:
+      hard = max([now] + [start[a] + d for a, (d, _) in preds[j].items()])
+      late = max([hard] + [start[a] + soft[s] for a, (_, s) in preds[j].items() if a in unsynced[_SS] or a in unsynced[_SY]])
+      if best is None or (late, -rank[j], j) < best[:3]:
+        best = (late, -rank[j], j, hard)
+    assert best is not None
+    _, _, i, begin = best
+    sync = 0
+    for a, (_, s) in preds[i].items():
+      for f in (_SS, _SY):
+        if s & f and a in unsynced[f]:
+          sync |= f
+    for f in (_SS, _SY):
+      if sync & f:
+        unsynced[f].clear()
+    while now < begin:
+      out.append(nop(min(begin - now, 6) - 1))
+      now = min(begin, now + 6)
+    if sync and cats[i] >= 5:
+      out.append(nop(0) | sync)
+      now += 1
+      sync = 0
+    out.append(ops[i] | sync)
+    start[i] = now
+    now += dur[i]
+    if cats[i] >= 4:
+      unsynced[_SS].add(i)
+    if cats[i] == 5:
+      unsynced[_SY].add(i)
+    ready.remove(i)
+    for j in succs[i]:
+      left[j] -= 1
+      if not left[j]:
+        ready.append(j)
+  return out
 
 
 # ---------------------------------------------------------------------------
@@ -1717,16 +1881,13 @@ def _emit_vec4_dag(
 
   def _ensure_ready(use_cat: str, vregs: list[int], sregs: list[int]) -> None:
     need = 0
+    # Mesa's ir3_delayslots: 3 slots between two ALU ops (cat1, cat2 and cat3 alike), 6 before an SFU op
+    lat = 7 if use_cat == "cat4" else 4
     for vr in vregs:
-      wcat = v_wcat.get(vr, "ready")
-      if wcat not in ("ready", "sfu"):
-        # Adreno 630 (Mesa ir3): cat2->cat2 needs 3 intervening cycles (t+4 -> 0 nops after rpt3);
-        # cross-cat (cat1/2<->cat3, cat3->cat3, *->cat4 SFU) needs 6 intervening cycles (t+7 -> nop(2) after rpt3).
-        lat = 4 if (wcat == "cat2" and use_cat == "cat2") else 7
+      if v_wcat.get(vr, "ready") not in ("ready", "sfu"):
         need = max(need, v_wcyc[vr] + lat)
     for sr in sregs:
-      # mov_imm_f32 is cat1; on Adreno 630 cat1 -> cat2/cat3/cat4 ALL need 6 intervening cycles (t+7)!
-      need = max(need, s_wcyc[sr] + 7)
+      need = max(need, s_wcyc[sr] + lat)
     _pad_to(need)
 
   def _peek_next_const(step: int) -> float | None:
@@ -2460,15 +2621,18 @@ def _wave_prologue(asm: _A6xxAsm, spec: _GemmSpec, w: _WaveConst, id_regs: dict[
   asm.emit(nop(5))
   for i in range(8):
     asm.emit(add_s_reg(R(_WAVE_OFF) + i, R(_WAVE_OFF) + i, base))
-  asm.emit(nop(5), getwid(slot), nop(5), nop(0, sy=True, ss=True), nop(5))
+  asm.pack()
+  asm.emit(getwid(slot), nop(5), nop(0, sy=True, ss=True), nop(5))
   asm.emit(and_b_imm(slot, slot, 512 // _WAVE_REGION - 1), nop(5), shl_b_imm(slot, slot, (4 * _WAVE_REGION).bit_length() - 1), nop(5))
   asm.emit(cov_u32u16(2 * R(1, 3), slot), shl_b_imm(x, slot, 1), nop(5), cov_u32u16(2 * slot, x), nop(5), mova(2 * slot), nop(5))
   # the first steps of k
-  for op in _wave_a_reads(spec, w, _WAVE_A[0]):
-    asm.emit(op, nop(5))
+  for i, op in enumerate(_wave_a_reads(spec, w, _WAVE_A[0])):
+    asm.emit(*([nop(5)] if i and not i % 2 else []), op)
+  asm.emit(nop(5))
   for i in range(8):
-    for op, _ in _wave_b_read(i):
-      asm.emit(op, nop(5))
+    for op, gap in _wave_b_read(i):
+      asm.emit(*([nop(gap - 2)] if gap else []), op)
+  asm.emit(nop(5))
 
 
 def _weave(asm: _A6xxAsm, ms: list[int], queue: list[tuple[int, int, int]], tail: list[tuple[int, int, int]]) -> None:
@@ -2746,7 +2910,10 @@ def _assemble_gemm(
   asm.emit(mov_f16_imm0(R(acc_lo_hr, 0)), nop(4))
   for hi in range(acc_lo_hr, acc_lo_hr + n_zero_acc):
     asm.emit(mov_f16(R(hi, 0), R(acc_lo_hr, 0), rpt=3))
-  asm.emit(nop(4))
+  if wave is None:
+    asm.pack()
+  else:
+    asm.emit(nop(4))
 
   # ---- INNER LOOP ----
   # Helper for B x-coord + kk offset (add_s_imm works for any alignment at 1-cycle latency)
@@ -3611,6 +3778,17 @@ def _assemble_gemm(
 
     # lk == 0 reduces k_idx = 1 .. gk - 1 from __local memory directly into hr4..hr(4 + n_acc - 1)!
     asm.emit(shl_b_imm(R(B, 1), R(B, 0), stride_sh), nop(5))
+    ldl_base = 0
+
+    def _ldl_offset(i: int) -> int:
+      """Slot i's offset for a ldl, which takes up to 4095 bytes. R(B, 1) only moves on when that isn't enough."""
+      nonlocal ldl_base
+      if (off := i * slot_stride - ldl_base) > 4095:
+        asm.add_imm(R(B, 1), R(B, 1), off, tmp=R(B, 2), ss=True)
+        asm.emit(nop(5))
+        ldl_base, off = ldl_base + off, 0
+      return off
+
     if n_acc == 1:
       # 1x4: burst up to 8 ldl_u32_2 into r(B+2)..r(B+5) -> 1 (ss) -> pairwise tree add into hr4!
       rem_k = gk - 1
@@ -3618,10 +3796,8 @@ def _assemble_gemm(
         chunk = min(8, rem_k)
         for ci in range(chunk):
           dst_r = R(B + 2 + (ci // 2), (ci % 2) * 2)
-          asm.emit(ldl_u32_2(dst_r, R(B, 1)))
-          if ci < chunk - 1 or rem_k > chunk:
-            asm.add_imm(R(B, 1), R(B, 1), slot_stride, tmp=R(B, 2), ss=True)
-            asm.emit(nop(5))
+          off = _ldl_offset(gk - 1 - rem_k + ci)
+          asm.emit(ldl_u32_2(dst_r, R(B, 1), off))
         asm.emit(nop(0, ss=True))
         # Pairwise reduce loaded half4s (hr_base .. hr_base + chunk - 1) into hr4 with >=8-cycle spacing!
         hrs = [2 * (B + 2) + ci for ci in range(chunk)]
@@ -3643,10 +3819,8 @@ def _assemble_gemm(
       while rem_k > 0:
         chunk = min(4, rem_k)
         for ci in range(chunk):
-          asm.emit(ldl_u32_4(R(B + 2 + ci, 0), R(B, 1)))
-          if ci < chunk - 1 or rem_k > chunk:
-            asm.add_imm(R(B, 1), R(B, 1), slot_stride, tmp=R(B, 2), ss=True)
-            asm.emit(nop(5))
+          off = _ldl_offset(gk - 1 - rem_k + ci)
+          asm.emit(ldl_u32_4(R(B + 2 + ci, 0), R(B, 1), off))
         asm.emit(nop(0, ss=True))
         for ci in range(chunk):
           h0 = 2 * (B + 2 + ci)
@@ -4038,7 +4212,11 @@ def _assemble_gemm(
         asm.eval_f32(lane_ast, R(out_r, li), acc_regs, rd_regs, spec.ep_float_defs, rem_temps, cse)
       asm.emit(nop(5, ss=True), stib_f32_4(R(out_r, 0), R(crd_r, 0), 0), nop(0, ss=True))
 
-  asm.emit(nop(0, sy=True))
+  # everything after the last branch or barrier, once what the loop left running is done
+  first = 1 + max(i for i, x in enumerate(asm.code) if x >> 61 == 7 or (x >> 61 == 0 and x >> 52 & 0xFF))
+  asm.code.insert(first, nop(5))
+  asm.pack(first + 1)
+  asm.emit(nop(0, sy=True, ss=True))
   if br_skip_ep_idx is not None:
     asm.code[br_skip_ep_idx] = br_not_p0(len(asm.code) - br_skip_ep_idx)
     asm.emit(nop_jp())
