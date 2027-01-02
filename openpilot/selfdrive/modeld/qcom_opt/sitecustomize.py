@@ -1,3 +1,4 @@
+import math
 import os
 import re
 from typing import Any, cast
@@ -9,8 +10,9 @@ if os.environ.get("OPENPILOT_QCOM_OPT") == "1":
   import tinygrad.runtime.support.compiler_qcom as compiler_qcom
   from tinygrad.codegen.opt import KernelOptError, Opt, OptOps
   from tinygrad.codegen.opt.postrange import Scheduler
-  from tinygrad.dtype import dtypes
-  from tinygrad.helpers import IMAGE, prod
+  from tinygrad.dtype import Invalid, dtypes
+  from tinygrad.helpers import FLOAT16, IMAGE, prod, resolve_pool_pads, round_up
+  from tinygrad.tensor import Tensor
   from tinygrad.uop.ops import AxisType, Ops, PatternMatcher, UOp, UPat
 
   from a6xx_gemm import A6XX_T128_MERG_MAGIC, compile_ir3_gemm, try_compile_a6xx_gemm
@@ -479,6 +481,19 @@ if os.environ.get("OPENPILOT_QCOM_OPT") == "1":
     except KernelOptError:
       return None
 
+  def _two_output_axis(k: Scheduler) -> int | None:
+    """The axis over the pairs of output texels that share one input texel: the input's index has 2 * axis + lane // 2."""
+    if k.reduceop is None or len(k.axes_of(reduce=True)) != 2:
+      return None
+    for buf in k.bufs[1:]:
+      terms = [t for t in buf.src[1].get_idx().split_uop(Ops.ADD) if len(t.src) == 2 and t.src[0].op is Ops.RANGE]
+      by2 = [t for t in terms if t.src[1].op is Ops.CONST and t.src[1].val == 2]
+      halves = [t for t in by2 if t.op in (Ops.DIV, Ops.TRUNCDIV) and t.src[0].vmax == 3]
+      pairs = [t.src[0] for t in by2 if t.op is Ops.MUL and t.src[0].vmax % 2 == 1]
+      if halves and pairs and (ax := k.rngs.index(pairs[0])) in k.upcastable_dims():
+        return ax
+    return None
+
   def _qcom_hand_coded_optimizations(k: Scheduler) -> Scheduler:
     if k.ren.target.device != "QCOM":
       return _orig_heur(k)
@@ -493,7 +508,12 @@ if os.environ.get("OPENPILOT_QCOM_OPT") == "1":
     if gemv_kt is not None:
       return gemv_kt
 
-    res = _orig_heur(k.copy())
+    # 0c) Depthwise conv with two outputs per input channel (_image_conv2d): both output texels of an input texel in one thread.
+    base = k.copy()
+    if (ax := _two_output_axis(k)) is not None:
+      base.apply_opt(Opt(OptOps.SPLIT, ax, (2, AxisType.UPCAST)))
+
+    res = _orig_heur(base)
 
     # 1) B=1 GEMV (group_for_reduces): fill 128t/256t waves with N on lidx0 and groupK=8 on lidx1.
     if res.group_for_reduces:
@@ -724,6 +744,35 @@ if os.environ.get("OPENPILOT_QCOM_OPT") == "1":
     return res
 
   cast(Any, heur).hand_coded_optimizations = _qcom_hand_coded_optimizations
+
+  # A depthwise conv with two outputs per input channel, like the 7x7s with stride 2. tinygrad pads the two up to four, so only half
+  # of each weight texel is used and the weights and the output stay buffers, read one value at a time. Here the outputs are packed
+  # four to a texel, as in any other depthwise conv, and a thread makes both outputs of its four input channels.
+  _orig_image_conv2d = Tensor.image_conv2d
+
+  def _image_conv2d(
+    self: Any, weight: Any, bias: Any = None, groups: int = 1, stride: Any = 1, dilation: Any = 1, padding: Any = 0, dtype: Any = None
+  ) -> Any:
+    (bs, _, iy, ix), (cout, cin, H, W) = self.shape, weight.shape
+    pads = resolve_pool_pads(padding, 2)
+    if not FLOAT16 or cin != 1 or groups % 4 != 0 or cout != groups * 2 or min(pads) < 0:
+      return _orig_image_conv2d(self, weight, bias, groups, stride, dilation, padding, dtype)
+
+    def pad_align(t: Any, dim: int) -> Any:
+      align = 32 if prod(t.shape[:dim]) == 1 or prod(t.shape) < 16384 * 4 else 256
+      size = round_up(t.shape[dim], align // math.gcd(prod(t.shape[dim:]) // t.shape[dim], align))
+      return t.pad(tuple((0, size - s) if d == dim else None for d, s in enumerate(t.shape)), value=Invalid) if size != t.shape[dim] else t
+
+    x = pad_align(self.permute(0, 2, 3, 1), 2).cast(dtypes.half).contiguous().cast(dtypes.float)[:, :, :ix, :]
+    w = pad_align(weight.reshape(cout // 4, 4, H, W).permute(0, 2, 3, 1), 1).cast(dtypes.half).contiguous().cast(dtypes.float)[:, :H, ...]
+    x = x.reshape(bs, iy, ix, groups).permute(0, 3, 1, 2).pad(pads)._pool((H, W), stride, dilation)  # (bs, groups, oy, ox, H, W)
+    x = x.permute(0, 2, 3, 1, 4, 5).reshape(bs, (oy := x.shape[2]), (ox := x.shape[3]), groups // 4, 2, 2, 1, H, W)
+    x = x.expand(bs, oy, ox, groups // 4, 2, 2, 2, H, W).reshape(bs, oy, ox, groups // 4, 2, 4, H, W)
+    w = w.permute(0, 3, 1, 2).reshape(1, 1, 1, groups // 4, 2, 4, H, W)
+    ret = (x * w).sum((-2, -1)).reshape(bs, oy, ox, cout).permute(0, 3, 1, 2)
+    return ret if bias is None else ret.add(bias.reshape(1, -1, 1, 1))
+
+  cast(Any, Tensor).image_conv2d = _image_conv2d
 
   # Hook QCOMCompiler.compile_cached to rewrite software round-to-even -> 1-cycle hardware rint()
   # and eligible GEMM kernels to A6xx THREAD128+MERGEDREGS ISA
