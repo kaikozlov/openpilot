@@ -745,9 +745,7 @@ if os.environ.get("OPENPILOT_QCOM_OPT") == "1":
 
   cast(Any, heur).hand_coded_optimizations = _qcom_hand_coded_optimizations
 
-  # A depthwise conv with two outputs per input channel, like the 7x7s with stride 2. tinygrad pads the two up to four, so only half
-  # of each weight texel is used and the weights and the output stay buffers, read one value at a time. Here the outputs are packed
-  # four to a texel, as in any other depthwise conv, and a thread makes both outputs of its four input channels.
+  # Better layouts for some of the convs, which the matrix multiplies are too
   _orig_image_conv2d = Tensor.image_conv2d
 
   def _image_conv2d(
@@ -755,14 +753,38 @@ if os.environ.get("OPENPILOT_QCOM_OPT") == "1":
   ) -> Any:
     (bs, _, iy, ix), (cout, cin, H, W) = self.shape, weight.shape
     pads = resolve_pool_pads(padding, 2)
-    if not FLOAT16 or cin != 1 or groups % 4 != 0 or cout != groups * 2 or min(pads) < 0:
-      return _orig_image_conv2d(self, weight, bias, groups, stride, dilation, padding, dtype)
+
+    # A matrix multiply comes as a 1x1 conv over a column of pixels. tinygrad aligns every row of pixels, so up to 63 of 64 texels are
+    # padding, and each pixel is on a page of its own. Folding the column puts enough pixels in a row that none is needed.
+    fold = 64 // math.gcd(round_up(cin, 4) // 4, 64)
+    if H == W == ix == groups == 1 and 1 < fold < iy and iy % fold == 0 and not any(pads) and math.prod(self.shape) * fold >= 16384 * 4:
+      folded = self.reshape(bs, cin, iy // fold, fold)
+      return _image_conv2d(folded, weight, bias, groups, stride, dilation, padding, dtype).reshape(bs, cout, iy, 1)
 
     def pad_align(t: Any, dim: int) -> Any:
       align = 32 if prod(t.shape[:dim]) == 1 or prod(t.shape) < 16384 * 4 else 256
-      size = round_up(t.shape[dim], align // math.gcd(prod(t.shape[dim:]) // t.shape[dim], align))
+      return pad_to(t, dim, round_up(t.shape[dim], align // math.gcd(prod(t.shape[dim:]) // t.shape[dim], align)))
+
+    def pad_to(t: Any, dim: int, size: int) -> Any:
       return t.pad(tuple((0, size - s) if d == dim else None for d, s in enumerate(t.shape)), value=Invalid) if size != t.shape[dim] else t
 
+    # The rows of B that a wave reads share few sets of the L2 cache if their distance divides by a large power of two. tinygrad only
+    # makes room between them if the distance is one itself. It's best if it is an odd multiple of 512 bytes, 16 steps of k.
+    # A single row of A has B in another layout, which adds up in another order.
+    k4 = cin // 4
+    if FLOAT16 and H == W == groups == 1 < iy * ix and cin % 4 == cout % 4 == 0 and k4 % 32 == 0 and k4 & (k4 - 1) and not any(pads):
+      x = pad_align(self.permute(0, 2, 3, 1), 2).cast(dtypes.half).contiguous().cast(dtypes.float)[:, :, :ix, :]
+      w = pad_to(weight.reshape(cout // 4, 4, k4, 4).permute(0, 2, 3, 1), 1, k4 + 16).cast(dtypes.half).contiguous().cast(dtypes.float)[:, :k4]
+      ret = (x.reshape(bs, iy, ix, 1, 1, k4, 4) * w.permute(0, 3, 1, 2).reshape(1, 1, 1, cout // 4, 4, k4, 4)).sum((-2, -1))
+      ret = ret.reshape(bs, iy, ix, cout).permute(0, 3, 1, 2)
+      return ret if bias is None else ret.add(bias.reshape(1, -1, 1, 1))
+
+    if not FLOAT16 or cin != 1 or groups % 4 != 0 or cout != groups * 2 or min(pads) < 0:
+      return _orig_image_conv2d(self, weight, bias, groups, stride, dilation, padding, dtype)
+
+    # A depthwise conv with two outputs per input channel, like the 7x7s with stride 2. tinygrad pads the two up to four, so only half
+    # of each weight texel is used and the weights and the output stay buffers, read one value at a time. Here the outputs are packed
+    # four to a texel, as in any other depthwise conv, and a thread makes both outputs of its four input channels.
     x = pad_align(self.permute(0, 2, 3, 1), 2).cast(dtypes.half).contiguous().cast(dtypes.float)[:, :, :ix, :]
     w = pad_align(weight.reshape(cout // 4, 4, H, W).permute(0, 2, 3, 1), 1).cast(dtypes.half).contiguous().cast(dtypes.float)[:, :H, ...]
     x = x.reshape(bs, iy, ix, groups).permute(0, 3, 1, 2).pad(pads)._pool((H, W), stride, dilation)  # (bs, groups, oy, ox, H, W)
