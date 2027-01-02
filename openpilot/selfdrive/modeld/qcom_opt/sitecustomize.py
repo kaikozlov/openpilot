@@ -845,6 +845,17 @@ if os.environ.get("OPENPILOT_QCOM_OPT") == "1":
       ret = (x.reshape(bs, iy, ix, 1, 1, k4, 4) * w.reshape(1, 1, 1, n4, 4, k4, 4)).sum((-2, -1)).reshape(bs, iy, ix, cout).permute(0, 3, 1, 2)
       return ret if bias is None else ret.add(bias.reshape(1, -1, 1, 1))
 
+    # The second multiply of an MLP, from many channels to few, is the only one that reads its input. With a texel's neighbours being the same
+    # channels of the next rows, a wave reads whole lines of memory, where otherwise each thread has lines of its own.
+    k4, rows = cin // 4, bs * iy * ix
+    if FLOAT16 and H == W == groups == 1 and not any(pads) and cin > cout and cin % 32 == cout % 32 == rows % 512 == 0 and rows <= 8192:
+      x = pad_to(self.permute(1, 0, 2, 3).reshape(k4, 4, rows).permute(0, 2, 1), 1, rows + 64)
+      x = x.cast(dtypes.half).contiguous().cast(dtypes.float)[:, :rows].permute(1, 0, 2)
+      w = pad_to(weight.reshape(cout // 4, 4, k4, 4).permute(0, 2, 3, 1), 1, k4 + 16 * (k4 % 32 == 0))
+      w = w.cast(dtypes.half).contiguous().cast(dtypes.float)[:, :k4].permute(0, 3, 1, 2)
+      ret = (x.reshape(rows, 1, 1, k4, 4) * w.reshape(1, cout // 4, 4, k4, 4)).sum((-2, -1)).reshape(bs, iy, ix, cout).permute(0, 3, 1, 2)
+      return ret if bias is None else ret.add(bias.reshape(1, -1, 1, 1))
+
     # The rows of B that a wave reads share few sets of the L2 cache if their distance divides by a large power of two. tinygrad only
     # makes room between them if the distance is one itself. It's best if it is an odd multiple of 512 bytes, 16 steps of k.
     # A single row of A has B in another layout, which adds up in another order.
@@ -983,6 +994,27 @@ if os.environ.get("OPENPILOT_QCOM_OPT") == "1":
           groups.setdefault((u.op, buf, expr, u.src[2] if u.op is Ops.LOAD and len(u.src) > 2 else None), {}).setdefault(const, u)
     close()
     return runs
+
+  _orig_drop_valid_stmts = coal._drop_valid_stmts
+
+  def _drop_valid_stmts(valid: UOp, idx: UOp, height: int, width: int) -> list[UOp]:
+    """tinygrad solves a condition for one of its terms to see whether the image's border takes care of it. Now and then, depending on the
+    order it has simplified things in, another term contains that one too, and the substitution never ends. Such a condition is kept.
+
+    The image's size is the one that drops the most conditions, and without any, the one that the first access finds easiest, which may make the
+    other ones divide. So the size in which _image_conv2d has stored 2048 rows counts as if it dropped one."""
+    divides = {Ops.MOD, Ops.DIV, Ops.AND, Ops.SHR}
+    if valid.op is Ops.CONST and width % 2048 == 64 and height % 16 == 0 and not {u.op for u in idx.simplify().toposort()} & divides:
+      return [valid]
+    dropped = []
+    for stmt in valid.split_uop(Ops.AND):
+      try:
+        dropped += _orig_drop_valid_stmts(stmt, idx, height, width)
+      except RuntimeError:
+        pass
+    return dropped
+
+  cast(Any, coal)._drop_valid_stmts = _drop_valid_stmts
 
   _orig_ir3_prerender = IR3Renderer.prerender
 

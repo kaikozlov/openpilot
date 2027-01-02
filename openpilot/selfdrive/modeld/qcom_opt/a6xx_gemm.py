@@ -949,7 +949,7 @@ def _parse_kernel(src: str) -> _GemmSpec | None:
   # Order loops so the largest a_dy==0 loop is innermost (loops[0]); outer loops can step a_dy too!
   raw_loops = [(loop_counts[i], a_dxs_raw[i], a_dys_raw[i], b_dxs_raw[i]) for i in range(len(loop_vars))]
   raw_loops.sort(key=lambda t: (t[2] != 0, -t[0]))
-  if raw_loops[0][2] != 0:
+  if raw_loops[0][2] != 0 and u_n != 32:  # only WAVE CONSTANTS can have a row's steps of k below each other in A
     return None
   # For multi-loop kernels, r1.z/r1.w hold outer counters so require a_row_dx within +/-511
   if len(raw_loops) > 1 and any(abs(d) > 511 for d in a_row_dx):
@@ -2621,14 +2621,14 @@ class _WaveConst:
 def _plan_wave_const(spec: _GemmSpec, a_width: int, b_width: int) -> _WaveConst | None:
   if spec.u_m != 1 or spec.u_n != 32 or len(spec.loops) != 1 or spec.k_iters % (_WAVE_K // 2) or spec.tex_a == spec.tex_b or spec.dot_mode:
     return None
-  if spec.a_dk_x != 1 or spec.b_dk_x != 4 or spec.b_kk_dx != (0, 1, 2, 3):
+  if (spec.a_dk_x, spec.loops[0][2]) not in ((1, 0), (0, 1)) or spec.b_dk_x != 4 or spec.b_kk_dx != (0, 1, 2, 3):
     return None
   if any(rd.tex_idx == spec.tex_a for rd in spec.ep_reads.values()):
     return None
   if math.prod(d for n, d in spec.dims.items() if n.startswith("lidx")) != 128:
     return None
   ax = _affine(spec.a_base_x, spec.dims)
-  wide_a = ax is not None and not (a_width % 2 or ax[0] % 2 or any(c % 2 for c in ax[1].values()))
+  wide_a = ax is not None and spec.a_dk_x == 1 and not (a_width % 2 or ax[0] % 2 or any(c % 2 for c in ax[1].values()))
   steps: dict[str, int] | None = None
   off = []
   for x, y in zip(spec.b_base_x, spec.b_base_y, strict=True):
@@ -2651,7 +2651,8 @@ def _wave_a_reads(spec: _GemmSpec, w: _WaveConst, regs: tuple[int, ...]) -> list
     reads = [isam_u32(R(r), R(0, 0), spec.tex_a) for r in regs]
   else:
     reads = [isam_f16(R(2 * r + i), R(0, 0), spec.tex_a) for r in regs for i in range(2)]
-  return [x for rd in reads for x in (rd, add_s_imm(R(0, 0), R(0, 0), 1, ss=True))]
+  at = R(0, 0) if spec.a_dk_x else R(0, 1)
+  return [x for rd in reads for x in (rd, add_s_imm(at, at, 1, ss=True))]
 
 
 def _wave_b_read(i: int) -> list[tuple[int, int]]:
