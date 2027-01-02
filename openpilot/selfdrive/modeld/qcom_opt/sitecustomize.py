@@ -10,8 +10,10 @@ if os.environ.get("OPENPILOT_QCOM_OPT") == "1":
   import tinygrad.runtime.support.compiler_qcom as compiler_qcom
   from tinygrad.codegen.opt import KernelOptError, Opt, OptOps
   from tinygrad.codegen.opt.postrange import Scheduler
+  from tinygrad.codegen.simplify import pm_flatten_range
   from tinygrad.dtype import Invalid, dtypes
   from tinygrad.helpers import FLOAT16, IMAGE, prod, resolve_pool_pads, round_up
+  from tinygrad.renderer.nir import IR3Renderer
   from tinygrad.tensor import Tensor
   from tinygrad.uop.ops import AxisType, Ops, PatternMatcher, UOp, UPat
 
@@ -743,7 +745,26 @@ if os.environ.get("OPENPILOT_QCOM_OPT") == "1":
               pass
     return res
 
-  cast(Any, heur).hand_coded_optimizations = _qcom_hand_coded_optimizations
+  def _fetch_ahead(k: Scheduler) -> Scheduler:
+    """Splits long sums over few threads in two loops, in the same order. IR3 unrolls the inner one, and then reads all of its texels at once.
+
+    It doesn't unroll loops of more than 32 steps, so each step would wait for memory, with too few threads to fill the time.
+    """
+    sizes = k.full_shape
+    if not all(isinstance(x, int) for x in sizes) or prod(sizes[a] for a in k.axes_of(AxisType.GLOBAL, AxisType.LOCAL)) > 512:
+      return k
+    for rng in [k.rngs[a] for a in k.axes_of(reduce=True) if k.rngs[a].axis_type not in (AxisType.LOCAL, AxisType.UPCAST) and sizes[a] > 32]:
+      steps = next((n for n in range(16, 1, -1) if rng.src[0].divides(n) is not None), 1)
+      if steps > 1:
+        inner = UOp.range(steps, next(k.opt_range), rng.axis_type, dtype=rng.dtype)
+        k.ast = k.ast.substitute({rng: rng.replace(src=(rng.src[0].divides(steps),)) * steps + inner}, extra_pm=pm_flatten_range)
+    return k
+
+  def _optimizations(k: Scheduler) -> Scheduler:
+    res = _qcom_hand_coded_optimizations(k)
+    return _fetch_ahead(res) if isinstance(k.ren, IR3Renderer) else res
+
+  cast(Any, heur).hand_coded_optimizations = _optimizations
 
   # Better layouts for some of the convs, which the matrix multiplies are too
   _orig_image_conv2d = Tensor.image_conv2d
@@ -830,7 +851,6 @@ if os.environ.get("OPENPILOT_QCOM_OPT") == "1":
   import tinygrad.codegen as codegen
   from tinygrad.renderer.cstyle import OpenCLRenderer, QCOMCLRenderer
   import tinygrad.renderer.nir as nir
-  from tinygrad.renderer.nir import IR3Renderer
   from tinygrad.runtime.autogen import mesa
 
   # tinygrad's NIR barrier only makes the threads wait for each other. Without the memory part, mesa emits no fence for local
