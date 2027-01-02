@@ -15,9 +15,9 @@ if os.environ.get("OPENPILOT_QCOM_OPT") == "1":
   from tinygrad.helpers import FLOAT16, IMAGE, prod, resolve_pool_pads, round_up
   from tinygrad.renderer.nir import IR3Renderer
   from tinygrad.tensor import Tensor
-  from tinygrad.uop.ops import AxisType, Ops, PatternMatcher, UOp, UPat
+  from tinygrad.uop.ops import AxisType, GroupOp, Ops, PatternMatcher, UOp, UPat
 
-  from a6xx_gemm import A6XX_T128_MERG_MAGIC, compile_ir3_gemm, try_compile_a6xx_gemm
+  from a6xx_gemm import A6XX_T128_MERG_MAGIC, compile_ir3_gemm, row_wave_tile, try_compile_a6xx_gemm
 
   _orig_heur = heur.hand_coded_optimizations
 
@@ -116,12 +116,53 @@ if os.environ.get("OPENPILOT_QCOM_OPT") == "1":
   # only for IR3's hand-written kernels. one that is tiled for wave constants, but whose images turn out not to allow them, is tiled again without
   wave_tiling = {"allowed": False, "chosen": False}
 
+  def _try_row_tile(k: Scheduler) -> Scheduler | None:
+    """16 or 12 rows by 4 columns per thread, for a multiply that _image_conv2d has stored for it (see ROWS IN CONSTANTS in a6xx_gemm)."""
+    if not wave_tiling["allowed"] or not hasattr(ops_qcom, "CPRenderer") or k.reduceop is None or k.reduceop.arg[0] is not Ops.ADD:
+      return None
+    mul, reduces = k.reduceop.src[0], k.axes_of(AxisType.WEAK, reduce=True)
+    if mul.op is not Ops.MUL or [k.full_shape[a] for a in reduces[1:]] != [2, 2]:
+      return None
+    factors = [_unwrap_index(x) for x in mul.src]
+    if None in factors or any(cast(UOp, f).src[0].dtype != dtypes.half for f in factors):
+      return None
+    idxs = [cast(UOp, f).src[1].get_idx() for f in factors]
+    # B's lanes are four of the output's columns, A's are steps of k
+    lanes = [next((r for r in idx.split_uop(Ops.ADD) if r.op is Ops.RANGE and r.vmax == 3 and r not in k.reduceop.src), None) for idx in idxs]
+    if (lanes[0] is None) == (lanes[1] is None):
+      return None
+    b = 0 if lanes[1] is None else 1
+    of_a, of_b = idxs[1 - b].backward_slice, idxs[b].backward_slice
+    outs = [k.rngs[a] for a in _const_gaxes(k)]
+    # a thread's rows are next to each other in A
+    in_a = [(r, u) for r in outs if r in of_a and r not in of_b for u in (12, 16) if (r.vmax + 1) % u == 0]
+    terms = [*idxs[1 - b].split_uop(Ops.ADD)]
+    rows, u_m = next(((r, u) for r, u in in_a if (r % u * 4).simplify() in terms), (None, 0))
+    cols = [r for r in outs if r in of_b and r not in of_a and r is not lanes[b]]
+    sizes = [int(r.vmax) + 1 for r in cols]
+    split = next((f for t in (128, 96) if (f := _split_into_factors(t, sizes)) is not None), None)
+    if rows is None or split is None or len([f for f in split if f > 1]) > 3:
+      return None
+    kt = k.copy()
+    try:
+      for r, n in ((lanes[b], 4), (rows, u_m), *((k.rngs[a], 2) for a in reduces[1:])):
+        kt.apply_opt(Opt(OptOps.SPLIT, kt.rngs.index(r), (n, AxisType.UPCAST)))
+      for r, f in reversed(list(zip(cols, split, strict=True))):
+        if f > 1:
+          kt.apply_opt(Opt(OptOps.SPLIT, kt.rngs.index(r), (f, AxisType.LOCAL)))
+    except KernelOptError:
+      return None
+    wave_tiling["chosen"] = True
+    return kt
+
   def _try_a6xx_gemm_tile(k: Scheduler) -> Scheduler | None:
     """Detect outer-product 2D image2d_t GEMM / 1x1-Conv / Attn@V kernels and tile for A6xx T128+MERGEDREGS."""
     if os.environ.get("OPENPILOT_A6XX_GEMM", "1") == "0" or not IMAGE:
       return None
     if k.reduceop is None or k.reduceop.arg[0] is not Ops.ADD:
       return None
+    if (rows := _try_row_tile(k)) is not None:
+      return rows
     # All buffers must be valid 2D images (no __global pointer args)
     if not all(coal.image_valid_dims(b.src[0].dtype, b.src[0].max_numel(), k.ren.target.arch) for b in k.bufs):
       return None
@@ -767,6 +808,10 @@ if os.environ.get("OPENPILOT_QCOM_OPT") == "1":
   cast(Any, heur).hand_coded_optimizations = _optimizations
 
   # Better layouts for some of the convs, which the matrix multiplies are too
+  def _is_stored(t: Any) -> bool:
+    """Whether `t` is a stored tensor in another shape or type, and so the same in every run"""
+    return all(u.op in {*GroupOp.Movement, *GroupOp.Defines, Ops.CAST, Ops.CONST, Ops.STACK} for u in t.uop.toposort())
+
   _orig_image_conv2d = Tensor.image_conv2d
 
   def _image_conv2d(
@@ -788,6 +833,17 @@ if os.environ.get("OPENPILOT_QCOM_OPT") == "1":
 
     def pad_to(t: Any, dim: int, size: int) -> Any:
       return t.pad(tuple((0, size - s) if d == dim else None for d, s in enumerate(t.shape)), value=Invalid) if size != t.shape[dim] else t
+
+    # With few rows of A, each of B's texels is used only a few times, and then a thread's reads of B cost more than its math. For those,
+    # neighbours in memory are what neighbouring threads read, and what one thread adds up together (see ROWS IN CONSTANTS).
+    if FLOAT16 and H == W == groups == 1 and not any(pads) and (tile := row_wave_tile(bs, iy, ix, cin, cout)) is not None and _is_stored(weight):
+      rows, k4, n4 = tile[0], cin // 4, cout // 4
+      x = self.permute(0, 2, 3, 1).reshape(bs, iy * ix // rows, rows, k4, 4).permute(0, 1, 3, 2, 4)
+      x = pad_to(x, 3, 16).cast(dtypes.half).contiguous().cast(dtypes.float)[:, :, :, :rows].permute(0, 1, 3, 2, 4)
+      w = pad_to(weight.permute(1, 0, 2, 3).reshape(cin // 2, 2, n4, 4).permute(0, 2, 1, 3), 1, round_up(n4, 32))
+      w = w.cast(dtypes.half).contiguous().cast(dtypes.float)[:, :n4].permute(0, 2, 1, 3).reshape(k4, 4, n4, 4).permute(2, 3, 0, 1)
+      ret = (x.reshape(bs, iy, ix, 1, 1, k4, 4) * w.reshape(1, 1, 1, n4, 4, k4, 4)).sum((-2, -1)).reshape(bs, iy, ix, cout).permute(0, 3, 1, 2)
+      return ret if bias is None else ret.add(bias.reshape(1, -1, 1, 1))
 
     # The rows of B that a wave reads share few sets of the L2 cache if their distance divides by a large power of two. tinygrad only
     # makes room between them if the distance is one itself. It's best if it is an odd multiple of 512 bytes, 16 steps of k.
