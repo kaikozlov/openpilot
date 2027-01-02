@@ -2748,10 +2748,9 @@ def row_wave_tile(batches: int, height: int, width: int, k: int, cols: int) -> t
   # the smaller ones split K between threads, which adds up in another order
   if batches * rows * cols <= 16384 or k % 16 or not 64 <= k <= 4096 or cols % 4 or cols > 4096 or rows > 128:
     return None
-  # a thread can't have parts of two lines of an image, or whatever writes A has to work out where each pixel goes
-  if width > 1 and width % _ROW_TILES[0]:
-    return None
-  u_m = next((u for u in _ROW_TILES if rows % u == 0), None)
+  # a thread has parts of a line of the image or whole lines. Otherwise, whatever writes A has to work out where each pixel goes
+  tiles = _ROW_TILES if width == 1 else _ROW_TILES[:1]
+  u_m = next((u for u in tiles if rows % u == 0 and (width % u == 0 or u % width == 0)), None)
   threads = next((t for t in (128, 96) if cols // 4 % t == 0), None)
   return (u_m, threads) if u_m is not None and threads is not None else None
 
